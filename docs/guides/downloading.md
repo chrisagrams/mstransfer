@@ -40,6 +40,35 @@ its own private `.part` file, which is never resumed.
   using it.
 - `force=True` discards any partial before downloading.
 
+## Split downloads
+
+`connections=N` (N > 1) splits one file across up to N concurrent `Range`
+requests. A `Range: bytes=0-0` probe learns the size; if the file fills at
+least two parts of `min_part_size` (default 8 MiB), the `.part` file is
+preallocated and each part is written at its offset. Each part must come back
+as a `206` with exactly the requested range and byte count, or the download
+fails with `ValueError`. When the server sent a strong `ETag`, every
+part carries it in `If-Range`, so a file that changes mid-download fails
+instead of mixing two versions.
+
+A server that ignores the probe's range sends the whole file, and that
+response is used as the download. A file too small to split is fetched with
+one plain request. A resumable partial from an earlier attempt takes
+precedence over splitting, and a split download is never itself resumable:
+its `.part` file is discarded if it fails.
+
+`connections` is per file, so a batch may have up to
+`parallel × connections` requests (and worker processes) open at once.
+
+Each part is fetched by its own worker process on its own connection, so the
+parts are parsed on separate cores rather than sharing one event loop:
+
+- The workers use httpx's default settings, so a `client=`'s transport, TLS
+  and proxy settings apply only to the probe.
+- Workers start with multiprocessing's `spawn` method, which re-imports the
+  main module.  A script that splits downloads needs an
+  `if __name__ == "__main__":` guard.
+
 ## Converting on download
 
 `store_as=` converts the file after download with mscompress. The source

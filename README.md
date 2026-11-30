@@ -79,19 +79,22 @@ The server names each stored file after the upload's stem, so `run1.mzML` and `r
 Download files from a server by URL, e.g. `http://remote-host:1319/v1/files/run1.msz`.
 
 ```
-mstransfer download <urls...> [--output-dir ./downloads] [--parallel 4] [--store-as msz|mzml|mszx] [--skip-existing] [--force] [--no-resume]
+mstransfer download <urls...> [--output-dir ./downloads] [--parallel 4] [--connections 1] [--store-as msz|mzml|mszx] [--skip-existing] [--force] [--no-resume]
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--output-dir`, `-o` | `./downloads` | Where downloaded files are written |
 | `--parallel`, `-p` | `4` | Number of concurrent downloads |
+| `--connections`, `-c` | `1` | HTTP connections per file (split via `Range` requests) |
 | `--store-as` | as-is | Convert each download to `msz`, `mzml` or (for `.mszx` only) `mszx` |
 | `--skip-existing` | off | Skip files whose output already exists |
 | `--force` | off | Download again even if the output exists, discarding any partial download |
 | `--no-resume` | off | Start interrupted downloads over instead of resuming them |
 
 If a download is interrupted (for example by a dropped connection or Ctrl-C), running the same command again picks up where it left off instead of starting over. If the file changed on the server in the meantime, or the server can't resume downloads, it starts from the beginning.
+
+With `--connections N` (N > 1), each file is split into up to N byte ranges fetched concurrently, each by its own worker process on its own connection, and written into a preallocated `.part` file. Each part is at least 8 MiB (`min_part_size` in the Python API), so small files use fewer connections. If the server does not support `Range` requests, the download falls back to a single stream. `--connections` is independent of `--parallel`: up to `parallel × connections` requests (and worker processes) may be open at once. A split download is not resumable; if it fails, it starts over next time.
 
 ### Authentication
 
