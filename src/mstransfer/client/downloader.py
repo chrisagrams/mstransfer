@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import multiprocessing
 import re
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-import aiofiles
 import httpx
 from filelock import BaseFileLock, FileLock, Timeout
 from pydantic import BaseModel, Field, ValidationError
@@ -17,6 +18,9 @@ from pydantic import BaseModel, Field, ValidationError
 from mstransfer.client.results import FileResult
 from mstransfer.client.utils import ThrottledCallback, optional_client
 from mstransfer.store import DownloadFormat, StorePlan
+
+if TYPE_CHECKING:
+    from multiprocessing.synchronize import Event
 
 __all__ = [
     "BatchDownloadProgress",
@@ -31,6 +35,11 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+# Shared with the split-download worker processes by _init_range_worker:
+# bytes written so far by each part, and a flag that tells them to stop.
+_worker_progress: Any = None
+_worker_abort: Event | None = None
 
 
 @runtime_checkable
@@ -85,32 +94,38 @@ class _PartialInfo(BaseModel):
     total: int = Field(gt=0)
 
 
-async def _download_range(
-    client: httpx.AsyncClient,
+def _init_range_worker(progress: Any, abort: Event) -> None:
+    """Give a split-download worker process the shared progress and abort."""
+    global _worker_progress, _worker_abort
+    _worker_progress, _worker_abort = progress, abort
+
+
+def _fetch_range(
+    index: int,
     url: str,
-    part_path: Path,
+    part_path: str,
     start: int,
     end: int,
     total: int,
-    *,
     headers: dict[str, str],
-    timeout: httpx.Timeout | None,
-    chunk_size: int,
-    throttled: ThrottledCallback | None,
+    timeout: dict[str, float | None],
 ) -> None:
-    """Fetch bytes `start..end` (inclusive) of a *total*-byte file at *start*."""
+    """Fetch bytes `start..end` (inclusive) of *url* in a worker process.
+
+    Uses its own `httpx.Client`, writes at *start* in the preallocated
+    *part_path*, and records its byte count in slot *index* of the shared
+    progress array.  Returns early once the abort flag is set.
+    """
     expected = end - start + 1
     expected_range = f"bytes {start}-{end}/{total}"
     written = 0
-    async with client.stream(
-        "GET",
-        url,
-        headers={**headers, "Range": f"bytes={start}-{end}"},
-        timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
-    ) as resp:
-        if resp.is_error:
-            await resp.aread()
-        resp.raise_for_status()
+    with (
+        httpx.Client(timeout=httpx.Timeout(**timeout)) as client,
+        client.stream(
+            "GET", url, headers={**headers, "Range": f"bytes={start}-{end}"}
+        ) as resp,
+    ):
+        # No raise_for_status: its error cannot be sent back to the parent.
         content_range = resp.headers.get("content-range")
         # Byte ranges of an encoded body do not match the file's bytes.
         if (
@@ -122,20 +137,18 @@ async def _download_range(
                 f"Asked {url} for {expected_range}, got status "
                 f"{resp.status_code} with Content-Range {content_range}"
             )
-
-        # Each part has its own handle so writes at different offsets
-        # never share a file position.
-        async with aiofiles.open(part_path, "r+b") as f:
-            await f.seek(start)
-            async for chunk in resp.aiter_bytes(chunk_size=chunk_size):
+        with open(part_path, "r+b") as f:
+            f.seek(start)
+            for chunk in resp.iter_raw():
+                if _worker_abort is not None and _worker_abort.is_set():
+                    return
                 written += len(chunk)
                 if written > expected:
                     raise ValueError(
                         f"Range {start}-{end} of {url} sent more than {expected} bytes"
                     )
-                await f.write(chunk)
-                if throttled:
-                    throttled(len(chunk))
+                f.write(chunk)
+                _worker_progress[index] = written
 
     if written != expected:
         raise ValueError(
@@ -188,12 +201,20 @@ async def async_download_file(
             `dest.parent/<dest stem>/<entry stem>.<ext>`.  The directory
             appears only once every member is written, and replaces any
             existing directory of that name.
-        chunk_size: Number of bytes per read chunk (default 1 MiB).
+        chunk_size: Bytes per chunk when decoding a compressed
+            (`Content-Encoding`) body (default 1 MiB).  Other bodies are
+            written as they arrive from the socket.
         connections: Number of concurrent HTTP connections used to fetch
             this file via `Range` requests (default 1, a single stream).
             Falls back to a single stream if the server does not support
             ranges or the file is too small to split.  A split download is
-            not resumable: its partial is discarded if it fails.
+            not resumable: its partial is discarded if it fails.  Each part
+            is fetched in its own worker process, on its own connection, so
+            the parts are parsed on separate cores.  The workers use httpx's
+            default settings, so *client*'s transport, TLS and proxy
+            settings apply only to the first request.  Workers start with
+            `spawn`, which re-imports the main module: a script that splits
+            downloads needs an `if __name__ == "__main__":` guard.
         min_part_size: Minimum bytes per ranged part (default 8 MiB); limits
             how many connections a small file is split across.
         timeout: Timeouts for the request, replacing *client*'s; pass
@@ -394,9 +415,17 @@ async def async_download_file(
                             progress_callback.on_progress(offset)
 
                     size = offset
-                    async with aiofiles.open(part_path, "ab" if offset else "wb") as f:
-                        async for chunk in resp.aiter_bytes(chunk_size=chunk_size):
-                            await f.write(chunk)
+                    # The raw body skips httpx's re-chunking copy.  An encoded
+                    # body needs decoding, and one a transport already read
+                    # into memory can only be replayed by aiter_bytes.
+                    chunks = (
+                        resp.aiter_bytes(chunk_size=chunk_size)
+                        if encoded or resp.is_stream_consumed
+                        else resp.aiter_raw()
+                    )
+                    with open(part_path, "ab" if offset else "wb") as f:
+                        async for chunk in chunks:
+                            f.write(chunk)
                             size += len(chunk)
                             if throttled:
                                 throttled(len(chunk))
@@ -423,29 +452,60 @@ async def async_download_file(
                 # If-Range makes every part fail if the file changes meanwhile.
                 part_headers = {**headers, "If-Range": etag} if etag else headers
                 # Preallocate so every part can seek to its offset independently.
-                async with aiofiles.open(part_path, "wb") as f:
-                    await f.truncate(split_total)
+                with open(part_path, "wb") as f:
+                    f.truncate(split_total)
                 step = -(-split_total // parts)  # ceil division
-                # The first failing part cancels the rest.
+                ranges = [
+                    (start, min(start + step, split_total) - 1)
+                    for start in range(0, split_total, step)
+                ]
+                # One worker process per part, each with one connection, so
+                # the parts are parsed on separate cores.
+                ctx = multiprocessing.get_context("spawn")
+                part_progress = ctx.Array("q", len(ranges), lock=False)
+                abort = ctx.Event()
+                pool = ProcessPoolExecutor(
+                    len(ranges),
+                    mp_context=ctx,
+                    initializer=_init_range_worker,
+                    initargs=(part_progress, abort),
+                )
+                loop = asyncio.get_running_loop()
+                part_timeout = (timeout or c.timeout).as_dict()
                 try:
-                    async with asyncio.TaskGroup() as tg:
-                        for start in range(0, split_total, step):
-                            tg.create_task(
-                                _download_range(
-                                    c,
-                                    url,
-                                    part_path,
-                                    start,
-                                    min(start + step, split_total) - 1,
-                                    split_total,
-                                    headers=part_headers,
-                                    timeout=timeout,
-                                    chunk_size=chunk_size,
-                                    throttled=throttled,
-                                )
-                            )
-                except ExceptionGroup as eg:
-                    raise eg.exceptions[0] from None
+                    pending = {
+                        loop.run_in_executor(
+                            pool,
+                            _fetch_range,
+                            index,
+                            url,
+                            str(part_path),
+                            start,
+                            end,
+                            split_total,
+                            part_headers,
+                            part_timeout,
+                        )
+                        for index, (start, end) in enumerate(ranges)
+                    }
+                    reported = 0
+                    while pending:
+                        done, pending = await asyncio.wait(
+                            pending,
+                            timeout=0.25,
+                            return_when=asyncio.FIRST_EXCEPTION,
+                        )
+                        if throttled:
+                            written = sum(part_progress)
+                            throttled(written - reported)
+                            reported = written
+                        for future in done:
+                            future.result()  # Raise the first part's error.
+                finally:
+                    # Stop parts still running after a failure or a
+                    # cancellation, without blocking the event loop on them.
+                    abort.set()
+                    pool.shutdown(wait=False, cancel_futures=True)
                 if throttled:
                     throttled.flush()
 
@@ -516,7 +576,7 @@ async def async_download_batch(
             `async_download_file` call.
         parallel: Maximum number of concurrent downloads (capped to file
             count).
-        chunk_size: Number of bytes per read chunk.
+        chunk_size: Bytes per chunk when decoding a compressed body.
         connections: Concurrent ranged connections *per file*, independent
             of *parallel*.  See `async_download_file`.
         min_part_size: Minimum bytes per ranged part.

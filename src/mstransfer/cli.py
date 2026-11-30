@@ -446,7 +446,7 @@ def main() -> None:
         "--chunk-size",
         type=int,
         default=1_048_576,
-        help="Download chunk size in bytes (default: 1048576)",
+        help="Decode chunk size in bytes for compressed responses (default: 1048576)",
     )
     dp.add_argument(
         "--store-as",

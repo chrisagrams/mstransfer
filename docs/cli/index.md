@@ -91,7 +91,7 @@ mstransfer download <urls...> [--output-dir ./downloads] [--parallel 4]
 | `--output-dir`, `-o` | `./downloads` | Directory to save files into |
 | `--parallel`, `-p` | `4` | Number of concurrent downloads |
 | `--connections`, `-c` | `1` | HTTP connections per file, split with `Range` requests (see [Split downloads](../guides/downloading.md#split-downloads)) |
-| `--chunk-size` | `1048576` | Download chunk size in bytes |
+| `--chunk-size` | `1048576` | Decode chunk size in bytes for compressed responses |
 | `--store-as` | keep as-is | Convert each file to `msz`, `mzml`, or `mszx` after downloading |
 | `--skip-existing` | off | Skip files whose destination already exists |
 | `--force` | off | Re-download even if the destination exists (overrides `--skip-existing`), discarding any partial download |

@@ -1497,67 +1497,116 @@ class TestAsyncDownloadBatch:
         assert "missing.bin" in errors
 
 
-# ---------------------------------------------------------------------------
-# Split (ranged) downloads
-# ---------------------------------------------------------------------------
+class _RangeHandler(http.server.BaseHTTPRequestHandler):
+    """Serves ``server.body`` with single byte ranges over a real socket.
+
+    Split parts run in worker processes with their own connections, so the
+    split tests need a real server rather than an httpx transport.  Records
+    each request's Range, Authorization and If-Range headers.  ``server.fault``
+    makes every part (not the probe) misbehave: ``"short"`` sends one byte
+    too few, ``"wrong_range"`` answers with the first byte, and
+    ``"wrong_total"`` reports a different file size.
+    """
+
+    def do_GET(self) -> None:  # noqa: N802
+        srv = self.server
+        range_header = self.headers.get("range")
+        srv.seen.append(  # type: ignore[attr-defined]
+            (
+                range_header,
+                self.headers.get("authorization"),
+                self.headers.get("if-range"),
+            )
+        )
+        body: bytes = srv.body  # type: ignore[attr-defined]
+        if range_header is None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", '"v1"')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        start, end = (int(v) for v in range_header[6:].split("-"))
+        end = min(end, len(body) - 1)
+        chunk = body[start : end + 1]
+        content_range = f"bytes {start}-{end}/{len(body)}"
+        fault = srv.fault if range_header != "bytes=0-0" else None  # type: ignore[attr-defined]
+        if fault == "short":
+            chunk = chunk[:-1]
+        elif fault == "wrong_range":
+            chunk, content_range = body[:1], f"bytes 0-0/{len(body)}"
+        elif fault == "wrong_total":
+            content_range = f"bytes {start}-{end}/{len(body) * 2}"
+        self.send_response(206)
+        self.send_header("Content-Range", content_range)
+        self.send_header("Content-Length", str(len(chunk)))
+        self.send_header("ETag", '"v1"')
+        self.end_headers()
+        self.wfile.write(chunk)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        pass
 
 
 @pytest.fixture()
-def range_server(tmp_path, test_msz):
-    """mstransfer app (which supports Range) serving a few files over ASGI.
+def range_server():
+    """A threaded HTTP server with Range support, on a real socket.
 
-    Returns a dict with an ``httpx.AsyncClient`` factory, the served
-    payloads, and a list recording the ``Range`` header of every request.
+    Serves 200_003 random bytes (an odd size, so parts are uneven) at any
+    path; ``server.url`` is the base URL.
     """
-    serve_dir = tmp_path / "range_serve"
-    serve_dir.mkdir()
-    big = os.urandom(200_003)  # odd size so parts are uneven
-    (serve_dir / "big.msz").write_bytes(big)
-    shutil.copy(test_msz, serve_dir / "test.msz")
-
-    app = create_app(output_dir=str(serve_dir), store_as="msz")
-    ranges: list[str | None] = []
-
-    async def _record(request: httpx.Request) -> None:
-        ranges.append(request.headers.get("range"))
-
-    def make_client() -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://test",
-            event_hooks={"request": [_record]},
-        )
-
-    return {"client": make_client, "big": big, "ranges": ranges}
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    server.body = os.urandom(200_003)  # type: ignore[attr-defined]
+    server.seen = []  # type: ignore[attr-defined]
+    server.fault = None  # type: ignore[attr-defined]
+    server.url = f"http://127.0.0.1:{server.server_address[1]}"  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
 
 
 @pytest.mark.asyncio
 class TestSplitDownload:
     async def test_split_download_byte_identical(self, range_server, tmp_path):
-        """A file split across N connections matches the source exactly."""
+        """A file split across N worker processes matches the source exactly."""
         dest = tmp_path / "out" / "big.msz"
-        async with range_server["client"]() as client:
-            result = await async_download_file(
-                "http://test/v1/files/big.msz",
-                dest,
-                connections=4,
-                min_part_size=1024,
-                chunk_size=4096,
-                client=client,
-            )
+        result = await async_download_file(
+            f"{range_server.url}/big.msz", dest, connections=4, min_part_size=1024
+        )
 
         assert result == dest
-        assert dest.read_bytes() == range_server["big"]
-        assert not dest.with_suffix(".msz.part").exists()
+        assert dest.read_bytes() == range_server.body
+        assert list(dest.parent.glob("*.part")) == []
 
         # One probe followed by one ranged GET per part.
-        size = len(range_server["big"])
+        size = len(range_server.body)
         step = -(-size // 4)
         expected_parts = [
             f"bytes={s}-{min(s + step, size) - 1}" for s in range(0, size, step)
         ]
-        assert range_server["ranges"][0] == "bytes=0-0"
-        assert sorted(range_server["ranges"][1:]) == sorted(expected_parts)
+        ranges = [r for r, _, _ in range_server.seen]
+        assert ranges[0] == "bytes=0-0"
+        assert sorted(ranges[1:]) == sorted(expected_parts)
+
+    async def test_parts_send_api_key_and_if_range(self, range_server, tmp_path):
+        """Every part carries the API key and the probe's ETag."""
+        dest = tmp_path / "big.msz"
+        await async_download_file(
+            f"{range_server.url}/big.msz",
+            dest,
+            connections=3,
+            min_part_size=1024,
+            api_key="secret",
+        )
+        assert dest.read_bytes() == range_server.body
+        assert range_server.seen[0] == ("bytes=0-0", "Bearer secret", None)
+        assert len(range_server.seen) == 4
+        assert {(auth, if_range) for _, auth, if_range in range_server.seen[1:]} == {
+            ("Bearer secret", '"v1"')
+        }
 
     async def test_split_progress_sums_to_size(self, range_server, tmp_path):
         """Progress deltas from all parts add up to the file size."""
@@ -1570,58 +1619,51 @@ class TestSplitDownload:
             def on_progress(self, bytes_delta: int) -> None:
                 deltas.append(bytes_delta)
 
-        async with range_server["client"]() as client:
-            await async_download_file(
-                "http://test/v1/files/big.msz",
-                tmp_path / "big.msz",
-                connections=3,
-                min_part_size=1024,
-                progress_callback=Tracker(),
-                client=client,
-            )
-        assert sum(deltas) == len(range_server["big"])
+        await async_download_file(
+            f"{range_server.url}/big.msz",
+            tmp_path / "big.msz",
+            connections=3,
+            min_part_size=1024,
+            progress_callback=Tracker(),
+        )
+        assert sum(deltas) == len(range_server.body)
 
     async def test_parts_capped_by_min_part_size(self, range_server, tmp_path):
         """Fewer parts than connections are used for smaller files."""
-        async with range_server["client"]() as client:
-            await async_download_file(
-                "http://test/v1/files/big.msz",
-                tmp_path / "big.msz",
-                connections=16,
-                min_part_size=100_000,
-                client=client,
-            )
+        await async_download_file(
+            f"{range_server.url}/big.msz",
+            tmp_path / "big.msz",
+            connections=16,
+            min_part_size=100_000,
+        )
         # 200_003 // 100_000 == 2 parts, plus the probe.
-        assert len(range_server["ranges"]) == 3
-        assert (tmp_path / "big.msz").read_bytes() == range_server["big"]
+        assert len(range_server.seen) == 3
+        assert (tmp_path / "big.msz").read_bytes() == range_server.body
 
     async def test_small_file_falls_back_to_single_stream(self, range_server, tmp_path):
         """Files below 2 * min_part_size are fetched with one plain GET."""
-        async with range_server["client"]() as client:
-            await async_download_file(
-                "http://test/v1/files/big.msz",
-                tmp_path / "big.msz",
-                connections=4,
-                client=client,
-            )
+        await async_download_file(
+            f"{range_server.url}/big.msz", tmp_path / "big.msz", connections=4
+        )
         # Probe, then a single un-ranged GET.
-        assert range_server["ranges"] == ["bytes=0-0", None]
-        assert (tmp_path / "big.msz").read_bytes() == range_server["big"]
+        assert [r for r, _, _ in range_server.seen] == ["bytes=0-0", None]
+        assert (tmp_path / "big.msz").read_bytes() == range_server.body
 
-    async def test_split_with_conversion(self, range_server, test_mzml, tmp_path):
+    async def test_split_with_conversion(
+        self, range_server, test_msz, test_mzml, tmp_path
+    ):
         """Split downloads still go through the store_as conversion step."""
-        async with range_server["client"]() as client:
-            result = await async_download_file(
-                "http://test/v1/files/test.msz",
-                tmp_path / "test.msz",
-                store_as="mzml",
-                connections=4,
-                min_part_size=1024,
-                client=client,
-            )
+        range_server.body = test_msz.read_bytes()
+        result = await async_download_file(
+            f"{range_server.url}/test.msz",
+            tmp_path / "test.msz",
+            store_as="mzml",
+            connections=4,
+            min_part_size=1024,
+        )
         assert result == tmp_path / "test.mzML"
         assert result.stat().st_size == test_mzml.stat().st_size
-        assert len(range_server["ranges"]) > 2
+        assert len(range_server.seen) > 2
         assert list(tmp_path.glob("*.part")) == []
         assert not (tmp_path / "test.msz").exists()
 
@@ -1645,119 +1687,29 @@ class TestSplitDownload:
         # The 200 probe response is reused as the download itself.
         assert ranges == ["bytes=0-0"]
 
-    async def test_short_part_raises_and_cleans_up(self, tmp_path):
-        """A part with too few bytes fails the download and removes .part."""
-        size = 4096
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            header = request.headers["range"]
-            if header == "bytes=0-0":
-                return httpx.Response(
-                    206,
-                    content=b"x",
-                    headers={"Content-Range": f"bytes 0-0/{size}"},
-                )
-            start, end = (int(v) for v in header.removeprefix("bytes=").split("-"))
-            # Return one byte short of the requested range.
-            return httpx.Response(
-                206,
-                content=b"x" * (end - start),
-                headers={"Content-Range": f"bytes {start}-{end}/{size}"},
-            )
-
-        dest = tmp_path / "f.msz"
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with pytest.raises(ValueError, match="sent 1023 of 1024 bytes"):
-                await async_download_file(
-                    "http://test/f.msz",
-                    dest,
-                    connections=4,
-                    min_part_size=1024,
-                    client=c,
-                )
-        assert not dest.exists()
-        assert not dest.with_suffix(".msz.part").exists()
-
-    async def test_mismatched_content_range_raises(self, tmp_path):
-        """A part whose Content-Range differs from the request is rejected."""
-        size = 4096
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            # Always answer with the first bytes regardless of the range.
-            return httpx.Response(
-                206,
-                content=b"x",
-                headers={"Content-Range": f"bytes 0-0/{size}"},
-            )
-
-        dest = tmp_path / "f.msz"
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with pytest.raises(ValueError, match="Content-Range bytes 0-0/4096"):
-                await async_download_file(
-                    "http://test/f.msz",
-                    dest,
-                    connections=2,
-                    min_part_size=1024,
-                    client=c,
-                )
-        assert not dest.with_suffix(".msz.part").exists()
-
-    async def test_part_with_different_total_raises(self, tmp_path):
-        """A part from a file of another size (it changed) is rejected."""
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            start, end = (int(v) for v in request.headers["range"][6:].split("-"))
-            total = 4096 if request.headers["range"] == "bytes=0-0" else 8192
-            return httpx.Response(
-                206,
-                content=b"x" * (end - start + 1),
-                headers={"Content-Range": f"bytes {start}-{end}/{total}"},
-            )
-
-        dest = tmp_path / "f.msz"
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with pytest.raises(ValueError, match="/8192"):
-                await async_download_file(
-                    "http://test/f.msz",
-                    dest,
-                    connections=2,
-                    min_part_size=1024,
-                    client=c,
-                )
-        assert not dest.with_suffix(".msz.part").exists()
-
-    async def test_parts_send_api_key_and_if_range(self, tmp_path):
-        """Every ranged part carries the API key and the probe's ETag."""
-        data = os.urandom(4096)
-        seen: list[tuple[str | None, str | None]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen.append(
-                (request.headers.get("authorization"), request.headers.get("if-range"))
-            )
-            start, end = (int(v) for v in request.headers["range"][6:].split("-"))
-            return httpx.Response(
-                206,
-                content=data[start : end + 1],
-                headers={
-                    "Content-Range": f"bytes {start}-{end}/{len(data)}",
-                    "ETag": '"v1"',
-                },
-            )
-
-        dest = tmp_path / "f.msz"
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+    @pytest.mark.parametrize(
+        ("fault", "match"),
+        [
+            ("short", r"sent \d+ of \d+ bytes"),
+            ("wrong_range", "Content-Range bytes 0-0/200003"),
+            ("wrong_total", "/400006"),
+        ],
+    )
+    async def test_bad_part_raises_and_cleans_up(
+        self, range_server, tmp_path, fault, match
+    ):
+        """A part that does not match its range fails the download."""
+        range_server.fault = fault
+        dest = tmp_path / "big.msz"
+        with pytest.raises(ValueError, match=match):
             await async_download_file(
-                "http://test/f.msz",
+                f"{range_server.url}/big.msz",
                 dest,
                 connections=2,
                 min_part_size=1024,
-                api_key="secret",
-                client=c,
             )
-        assert dest.read_bytes() == data
-        assert seen[0] == ("Bearer secret", None)
-        assert seen[1:] == [("Bearer secret", '"v1"')] * 2
+        assert not dest.exists()
+        assert list(tmp_path.glob("*.part")) == []
 
     async def test_invalid_connections_raises(self, tmp_path):
         with pytest.raises(ValueError, match="connections"):
@@ -1768,27 +1720,18 @@ class TestSplitDownload:
     async def test_batch_forwards_connections(self, range_server, tmp_path):
         """Batch downloads split each file independently of `parallel`."""
         requests = [
-            DownloadRequest(
-                url="http://test/v1/files/big.msz", dest=tmp_path / "a.msz"
-            ),
-            DownloadRequest(
-                url="http://test/v1/files/big.msz", dest=tmp_path / "b.msz"
-            ),
+            DownloadRequest(url=f"{range_server.url}/big.msz", dest=tmp_path / "a.msz"),
+            DownloadRequest(url=f"{range_server.url}/big.msz", dest=tmp_path / "b.msz"),
         ]
-        async with range_server["client"]() as client:
-            results = await async_download_batch(
-                requests,
-                parallel=2,
-                connections=2,
-                min_part_size=1024,
-                client=client,
-            )
+        results = await async_download_batch(
+            requests, parallel=2, connections=2, min_part_size=1024
+        )
         assert len(results) == 2
         for r in results:
             assert r.response is not None
-            assert r.response.path.read_bytes() == range_server["big"]
+            assert r.response.path.read_bytes() == range_server.body
         # Two files × (probe + 2 parts).
-        assert len(range_server["ranges"]) == 6
+        assert len(range_server.seen) == 6
 
 
 class _Body(httpx.AsyncByteStream):

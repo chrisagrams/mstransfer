@@ -58,7 +58,16 @@ precedence over splitting, and a split download is never itself resumable:
 its `.part` file is discarded if it fails.
 
 `connections` is per file, so a batch may have up to
-`parallel × connections` requests open at once.
+`parallel × connections` requests (and worker processes) open at once.
+
+Each part is fetched by its own worker process on its own connection, so the
+parts are parsed on separate cores rather than sharing one event loop:
+
+- The workers use httpx's default settings, so a `client=`'s transport, TLS
+  and proxy settings apply only to the probe.
+- Workers start with multiprocessing's `spawn` method, which re-imports the
+  main module.  A script that splits downloads needs an
+  `if __name__ == "__main__":` guard.
 
 ## Converting on download
 
