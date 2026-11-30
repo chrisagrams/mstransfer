@@ -4,42 +4,46 @@ from __future__ import annotations
 
 import asyncio
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
-from mstransfer.server.models import FileInfo, StoreFormat
+    from mstransfer.server.models import ServedFile
 
-VALID_EXTENSIONS: dict[str, StoreFormat] = {
-    ".msz": "msz",
-    ".mzml": "mzml",
-}
+from mstransfer.server.models import FileInfo
+from mstransfer.store import MSFormat
 
 
 @runtime_checkable
 class FileProvider(Protocol):
     """Contract that file providers must satisfy.
 
-    Implementations may return :class:`FileInfo` subclasses from
-    :meth:`list_files`; the return type is :class:`~collections.abc.Sequence`
+    Implementations may return `FileInfo` subclasses from
+    `list_files`; the return type is `Sequence`
     so that subclass lists are accepted without type errors.
+
+    `get_file` returns the file to serve for *filename*, or `None` for a
+    404.  A `Path` is served under its own name.  When the file is
+    stored under a different name (e.g. a content-addressed blob with no
+    extension), return a `ServedFile` instead: its `path` is streamed and
+    its `name` is used for `Content-Disposition` and the media type.
     """
 
     async def list_files(self) -> Sequence[FileInfo]: ...
 
-    async def get_file(self, filename: str) -> Path | None: ...
+    async def get_file(self, filename: str) -> Path | ServedFile | None: ...
 
 
 class DirectoryFileProvider:
-    """Default provider — scans a directory for .msz/.mzML files."""
+    """Default provider — scans a directory for .msz/.mszx/.mzML files."""
 
     def __init__(self, directory: Path) -> None:
         self._directory = directory
 
     async def list_files(self) -> Sequence[FileInfo]:
-        """Return metadata for every .msz / .mzML file in the directory."""
+        """Return metadata for every .msz / .mszx / .mzML file in the directory."""
         return await asyncio.to_thread(self._scan)
 
     async def get_file(self, filename: str) -> Path | None:
@@ -68,8 +72,7 @@ class DirectoryFileProvider:
         for entry in os.scandir(self._directory):
             if not entry.is_file():
                 continue
-            ext = Path(entry.name).suffix.lower()
-            fmt = VALID_EXTENSIONS.get(ext)
+            fmt = MSFormat.from_path(entry.name)
             if fmt is None:
                 continue
             results.append(

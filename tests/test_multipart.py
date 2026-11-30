@@ -20,11 +20,16 @@ from mstransfer.client.sender import (
 from mstransfer.client.utils import async_file_range_generator
 from mstransfer.server.models import MAX_UPLOAD_PARTS, TransferState
 from mstransfer.server.state import PartError, TransferRegistry
+from mstransfer.store import MSFormat, StorePlan
 from tests.test_client import _live_server, _live_server_mzml  # noqa: F401
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _plan(output_dir: Path, filename: str) -> StorePlan:
+    return StorePlan.for_upload(output_dir, filename, None, MSFormat.MSZ)
 
 
 def _split(payload: bytes, part_size: int) -> list[bytes]:
@@ -63,14 +68,18 @@ async def _put_part(
 class TestRegistryMultipart:
     def test_create_multipart_computes_parts(self, tmp_path):
         reg = TransferRegistry()
-        rec = reg.create_multipart("t1", "f.msz", tmp_path / "f.msz", 10, 4)
+        rec = reg.create_multipart(
+            "t1", "f.msz", _plan(tmp_path, "f.msz"), tmp_path / "f.msz", 10, 4
+        )
         assert rec.total_bytes == 10
         assert rec.parts is not None
         assert [(p.offset, p.size) for p in rec.parts] == [(0, 4), (4, 4), (8, 2)]
 
     def test_aggregate_bytes_received(self, tmp_path):
         reg = TransferRegistry()
-        reg.create_multipart("t1", "f.msz", tmp_path / "f.msz", 10, 4)
+        reg.create_multipart(
+            "t1", "f.msz", _plan(tmp_path, "f.msz"), tmp_path / "f.msz", 10, 4
+        )
         reg.begin_part("t1", 0)
         reg.begin_part("t1", 2)
         reg.update_part("t1", 0, 3)
@@ -85,7 +94,9 @@ class TestRegistryMultipart:
 
     def test_concurrent_same_part_rejected(self, tmp_path):
         reg = TransferRegistry()
-        reg.create_multipart("t1", "f.msz", tmp_path / "f.msz", 10, 4)
+        reg.create_multipart(
+            "t1", "f.msz", _plan(tmp_path, "f.msz"), tmp_path / "f.msz", 10, 4
+        )
         reg.begin_part("t1", 1)
         with pytest.raises(PartError) as exc_info:
             reg.begin_part("t1", 1)
@@ -95,7 +106,9 @@ class TestRegistryMultipart:
 
     def test_complete_requires_all_parts(self, tmp_path):
         reg = TransferRegistry()
-        reg.create_multipart("t1", "f.msz", tmp_path / "f.msz", 8, 4)
+        reg.create_multipart(
+            "t1", "f.msz", _plan(tmp_path, "f.msz"), tmp_path / "f.msz", 8, 4
+        )
         reg.begin_part("t1", 0)
         reg.update_part("t1", 0, 4)
         reg.end_part("t1", 0)
@@ -118,7 +131,9 @@ class TestRegistryMultipart:
 
     def test_eviction_drops_multipart_state(self, tmp_path):
         reg = TransferRegistry(maxsize=1)
-        reg.create_multipart("t1", "a.msz", tmp_path / "a.msz", 8, 4)
+        reg.create_multipart(
+            "t1", "a.msz", _plan(tmp_path, "a.msz"), tmp_path / "a.msz", 8, 4
+        )
         reg.abort_multipart("t1", reason="test")
         reg.create("t2", "b.msz")
         assert reg.get("t1") is None
@@ -131,7 +146,9 @@ class TestRegistryMultipart:
 
     def test_complete_rejected_while_part_in_flight(self, tmp_path):
         reg = TransferRegistry()
-        reg.create_multipart("t1", "f.msz", tmp_path / "f.msz", 4, 4)
+        reg.create_multipart(
+            "t1", "f.msz", _plan(tmp_path, "f.msz"), tmp_path / "f.msz", 4, 4
+        )
         reg.begin_part("t1", 0)
         reg.update_part("t1", 0, 4)
         with pytest.raises(PartError) as exc_info:
@@ -246,9 +263,10 @@ async def test_part_wrong_size_rejected(msz_client):
 
 
 @pytest.mark.asyncio
-async def test_part_overflow_without_content_length(msz_client, tmp_output):
+async def test_part_overflow_without_content_length(msz_app, msz_client):
     """A streamed (chunked) body that overruns its part must not touch neighbours."""
     await _init(msz_client, "mp7", 8, 4)
+    upload = msz_app.state.transfers.get_multipart("mp7")
     assert (await _put_part(msz_client, "mp7", 1, b"BBBB")).status_code == 200
 
     async def _body():
@@ -257,7 +275,7 @@ async def test_part_overflow_without_content_length(msz_client, tmp_output):
 
     resp = await msz_client.put("/v1/uploads/mp7/parts/0", content=_body())
     assert resp.status_code == 400
-    assert (tmp_output / "test.msz").read_bytes()[4:] == b"BBBB"
+    assert upload.path.read_bytes()[4:] == b"BBBB"
     status = (await msz_client.get("/v1/transfer/mp7/status")).json()
     assert status["parts"][0]["bytes_received"] == 0
 
@@ -298,7 +316,7 @@ async def test_abort(msz_client, tmp_output):
     resp = await msz_client.delete("/v1/uploads/mp10")
     assert resp.status_code == 200
     assert resp.json()["state"] == "error"
-    assert not (tmp_output / "test.msz").exists()
+    assert list(tmp_output.iterdir()) == []
     assert (await _put_part(msz_client, "mp10", 1, b"efgh")).status_code == 409
 
 
@@ -367,18 +385,41 @@ async def test_legacy_upload_still_works(msz_client, tmp_output, test_msz):
 
 @pytest.mark.asyncio
 async def test_init_allocation_failure(msz_client, tmp_output):
-    # A directory in the way makes opening the output file fail.
-    (tmp_output / "test.msz").mkdir()
-    resp = await _init(msz_client, "mp15", 8, 4)
+    with patch(
+        "mstransfer.server.routes.aiofiles.open", side_effect=OSError("disk full")
+    ):
+        resp = await _init(msz_client, "mp15", 8, 4)
     assert resp.status_code == 500
     status = (await msz_client.get("/v1/transfer/mp15/status")).json()
     assert status["state"] == "error"
+    # The output is no longer reserved, so a new upload of it can start.
+    assert (await _init(msz_client, "mp15b", 8, 4)).status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_part_progress_updated_while_streaming(msz_client, tmp_output):
+async def test_init_rejects_existing_output(msz_client, tmp_output):
+    (tmp_output / "test.msz").write_bytes(b"old")
+    resp = await _init(msz_client, "mp15c", 8, 4)
+    assert resp.status_code == 409
+    assert "already exists" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_init_rejects_output_being_written(msz_client):
+    assert (await _init(msz_client, "mp15d", 8, 4)).status_code == 200
+    resp = await _init(msz_client, "mp15e", 8, 4)
+    assert resp.status_code == 409
+    assert "being written" in resp.json()["detail"]
+    # Aborting the first upload releases the output.
+    assert (await msz_client.delete("/v1/uploads/mp15d")).status_code == 200
+    assert (await _init(msz_client, "mp15e", 8, 4)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_part_progress_updated_while_streaming(msz_app, msz_client):
     """Bodies with many chunks report progress before the part finishes."""
     await _init(msz_client, "mp16", 100, 100)
+    upload = msz_app.state.transfers.get_multipart("mp16")
 
     async def _body():
         for _ in range(100):
@@ -387,7 +428,7 @@ async def test_part_progress_updated_while_streaming(msz_client, tmp_output):
     resp = await msz_client.put("/v1/uploads/mp16/parts/0", content=_body())
     assert resp.status_code == 200
     assert resp.json()["bytes_received"] == 100
-    assert (tmp_output / "test.msz").read_bytes() == b"x" * 100
+    assert upload.path.read_bytes() == b"x" * 100
 
 
 @pytest.mark.asyncio
@@ -434,13 +475,17 @@ async def test_abort_record_missing(msz_app, msz_client):
 
 
 @pytest.mark.asyncio
-async def test_complete_decompression_failure(mzml_client, test_msz):
+async def test_complete_decompression_failure(mzml_app, mzml_client, test_msz):
     payload = test_msz.read_bytes()
     await _init(mzml_client, "mp20", len(payload), len(payload))
     await _put_part(mzml_client, "mp20", 0, payload)
+    upload = mzml_app.state.transfers.get_multipart("mp20")
 
-    with patch("mstransfer.server.routes.MSZFile", side_effect=RuntimeError("corrupt")):
+    with patch.object(
+        StorePlan, "finalize", AsyncMock(side_effect=RuntimeError("corrupt"))
+    ):
         resp = await mzml_client.post("/v1/uploads/mp20/complete")
+    assert not upload.path.exists()
     assert resp.status_code == 200
     assert resp.json()["state"] == "error"
     status = (await mzml_client.get("/v1/transfer/mp20/status")).json()
@@ -554,7 +599,8 @@ class TestClientMultipart:
             min_part_size=100_000,
         )
         assert result.state == "done"
-        written = _live_server["output_dir"] / "test.msz"
+        # Archives are stored as-is, under their own extension.
+        written = _live_server["output_dir"] / "test.mszx"
         assert written.read_bytes() == test_mszx.read_bytes()
 
     @pytest.mark.asyncio
@@ -615,7 +661,7 @@ class TestClientMultipart:
 
         status = await _status(_live_server["base_url"], str(transfer_id))
         assert status["state"] == "error"
-        assert not (_live_server["output_dir"] / "test.msz").exists()
+        assert list(_live_server["output_dir"].iterdir()) == []
 
     @pytest.mark.asyncio
     async def test_abort_failure_still_raises_part_error(
