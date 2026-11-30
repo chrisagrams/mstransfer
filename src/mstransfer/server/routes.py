@@ -315,8 +315,10 @@ def make_router(
             else "application/octet-stream"
         )
 
-        return FileResponse(
+        response = FileResponse(
             path, media_type=content_type, filename=name, stat_result=stat
         )
+        response.chunk_size = 1024 * 1024
+        return response
 
     return router
