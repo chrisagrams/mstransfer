@@ -47,7 +47,7 @@ requests. A `Range: bytes=0-0` probe learns the size; if the file fills at
 least two parts of `min_part_size` (default 8 MiB), the `.part` file is
 preallocated and each part is written at its offset. Each part must come back
 as a `206` with exactly the requested range and byte count, or the download
-fails with `PartialDownloadError`. When the server sent a strong `ETag`, every
+fails with `ValueError`. When the server sent a strong `ETag`, every
 part carries it in `If-Range`, so a file that changes mid-download fails
 instead of mixing two versions.
 

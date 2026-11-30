@@ -24,10 +24,7 @@ from mscompress.mszx import compress_batch
 
 from mstransfer.client import DownloadRequest, DownloadResult, FileResult
 from mstransfer.client.downloader import (
-    PartialDownloadError,
     _FileProgressAdapter,
-    _parse_content_range,
-    _split_ranges,
     async_download_batch,
     async_download_file,
     download_batch,
@@ -1534,24 +1531,6 @@ def range_server(tmp_path, test_msz):
     return {"client": make_client, "big": big, "ranges": ranges}
 
 
-class TestRangeHelpers:
-    def test_split_ranges_even(self):
-        assert _split_ranges(100, 4) == [(0, 24), (25, 49), (50, 74), (75, 99)]
-
-    def test_split_ranges_uneven_covers_all_bytes(self):
-        ranges = _split_ranges(10, 3)
-        assert ranges == [(0, 3), (4, 7), (8, 9)]
-
-    def test_parse_content_range(self):
-        assert _parse_content_range("bytes 0-0/1234") == (0, 0, 1234)
-
-    @pytest.mark.parametrize(
-        "value", [None, "", "bytes */1234", "items 0-1/2", "bytes 0-1/*"]
-    )
-    def test_parse_content_range_invalid(self, value):
-        assert _parse_content_range(value) is None
-
-
 @pytest.mark.asyncio
 class TestSplitDownload:
     async def test_split_download_byte_identical(self, range_server, tmp_path):
@@ -1573,7 +1552,10 @@ class TestSplitDownload:
 
         # One probe followed by one ranged GET per part.
         size = len(range_server["big"])
-        expected_parts = [f"bytes={s}-{e}" for s, e in _split_ranges(size, 4)]
+        step = -(-size // 4)
+        expected_parts = [
+            f"bytes={s}-{min(s + step, size) - 1}" for s in range(0, size, step)
+        ]
         assert range_server["ranges"][0] == "bytes=0-0"
         assert sorted(range_server["ranges"][1:]) == sorted(expected_parts)
 
@@ -1685,7 +1667,7 @@ class TestSplitDownload:
 
         dest = tmp_path / "f.msz"
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with pytest.raises(PartialDownloadError):
+            with pytest.raises(ValueError, match="sent 1023 of 1024 bytes"):
                 await async_download_file(
                     "http://test/f.msz",
                     dest,
@@ -1710,7 +1692,31 @@ class TestSplitDownload:
 
         dest = tmp_path / "f.msz"
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            with pytest.raises(PartialDownloadError, match="Requested range"):
+            with pytest.raises(ValueError, match="Content-Range bytes 0-0/4096"):
+                await async_download_file(
+                    "http://test/f.msz",
+                    dest,
+                    connections=2,
+                    min_part_size=1024,
+                    client=c,
+                )
+        assert not dest.with_suffix(".msz.part").exists()
+
+    async def test_part_with_different_total_raises(self, tmp_path):
+        """A part from a file of another size (it changed) is rejected."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            start, end = (int(v) for v in request.headers["range"][6:].split("-"))
+            total = 4096 if request.headers["range"] == "bytes=0-0" else 8192
+            return httpx.Response(
+                206,
+                content=b"x" * (end - start + 1),
+                headers={"Content-Range": f"bytes {start}-{end}/{total}"},
+            )
+
+        dest = tmp_path / "f.msz"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            with pytest.raises(ValueError, match="/8192"):
                 await async_download_file(
                     "http://test/f.msz",
                     dest,

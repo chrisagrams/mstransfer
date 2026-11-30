@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +24,6 @@ __all__ = [
     "DownloadProgressCallback",
     "DownloadRequest",
     "DownloadResult",
-    "PartialDownloadError",
     "async_download_batch",
     "async_download_file",
     "download_batch",
@@ -85,64 +85,42 @@ class _PartialInfo(BaseModel):
     total: int = Field(gt=0)
 
 
-class PartialDownloadError(RuntimeError):
-    """Raised when a ranged part does not match the requested byte range."""
-
-
-def _parse_content_range(value: str | None) -> tuple[int, int, int] | None:
-    """Parse `bytes start-end/size` into a tuple, or *None* if invalid."""
-    if not value:
-        return None
-    unit, _, spec = value.strip().partition(" ")
-    span, _, total = spec.partition("/")
-    first, _, last = span.partition("-")
-    if unit.lower() != "bytes" or not (
-        first.isdigit() and last.isdigit() and total.isdigit()
-    ):
-        return None
-    return int(first), int(last), int(total)
-
-
-def _split_ranges(size: int, parts: int) -> list[tuple[int, int]]:
-    """Split *size* bytes into *parts* contiguous inclusive byte ranges."""
-    step = -(-size // parts)  # ceil division
-    return [(s, min(s + step, size) - 1) for s in range(0, size, step)]
-
-
 async def _download_range(
     client: httpx.AsyncClient,
     url: str,
     part_path: Path,
     start: int,
     end: int,
+    total: int,
     *,
     headers: dict[str, str],
     timeout: httpx.Timeout | None,
     chunk_size: int,
     throttled: ThrottledCallback | None,
 ) -> None:
-    """Fetch bytes `start..end` (inclusive) and write them at *start*."""
+    """Fetch bytes `start..end` (inclusive) of a *total*-byte file at *start*."""
     expected = end - start + 1
+    expected_range = f"bytes {start}-{end}/{total}"
     written = 0
-    request_headers = {**headers, "Range": f"bytes={start}-{end}"}
     async with client.stream(
         "GET",
         url,
-        headers=request_headers,
+        headers={**headers, "Range": f"bytes={start}-{end}"},
         timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
     ) as resp:
         if resp.is_error:
             await resp.aread()
         resp.raise_for_status()
-        content_range = _parse_content_range(resp.headers.get("content-range"))
-        if resp.status_code != 206 or content_range is None:
-            raise PartialDownloadError(
-                f"Server did not honor range {start}-{end} (status {resp.status_code})"
-            )
-        if content_range[:2] != (start, end):
-            raise PartialDownloadError(
-                f"Requested range {start}-{end}, got "
-                f"{content_range[0]}-{content_range[1]}"
+        content_range = resp.headers.get("content-range")
+        # Byte ranges of an encoded body do not match the file's bytes.
+        if (
+            resp.status_code != 206
+            or content_range != expected_range
+            or "content-encoding" in resp.headers
+        ):
+            raise ValueError(
+                f"Asked {url} for {expected_range}, got status "
+                f"{resp.status_code} with Content-Range {content_range}"
             )
 
         # Each part has its own handle so writes at different offsets
@@ -152,65 +130,17 @@ async def _download_range(
             async for chunk in resp.aiter_bytes(chunk_size=chunk_size):
                 written += len(chunk)
                 if written > expected:
-                    raise PartialDownloadError(
-                        f"Range {start}-{end} returned more than {expected} bytes"
+                    raise ValueError(
+                        f"Range {start}-{end} of {url} sent more than {expected} bytes"
                     )
                 await f.write(chunk)
                 if throttled:
                     throttled(len(chunk))
 
     if written != expected:
-        raise PartialDownloadError(
-            f"Range {start}-{end} returned {written} of {expected} bytes"
+        raise ValueError(
+            f"Range {start}-{end} of {url} sent {written} of {expected} bytes"
         )
-
-
-async def _download_split(
-    client: httpx.AsyncClient,
-    url: str,
-    part_path: Path,
-    size: int,
-    parts: int,
-    *,
-    headers: dict[str, str],
-    timeout: httpx.Timeout | None,
-    chunk_size: int,
-    throttled: ThrottledCallback | None,
-) -> None:
-    """Download *url* as *parts* concurrent ranged GETs into *part_path*."""
-    # Preallocate so every part can seek to its offset independently.
-    async with aiofiles.open(part_path, "wb") as f:
-        await f.truncate(size)
-
-    tasks = [
-        asyncio.ensure_future(
-            _download_range(
-                client,
-                url,
-                part_path,
-                start,
-                end,
-                headers=headers,
-                timeout=timeout,
-                chunk_size=chunk_size,
-                throttled=throttled,
-            )
-        )
-        for start, end in _split_ranges(size, parts)
-    ]
-
-    # Fail fast: on the first error, cancel the remaining parts.
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-    finally:
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    for t in done:
-        exc = t.exception()
-        if exc is not None:
-            raise exc
 
 
 async def async_download_file(
@@ -299,8 +229,9 @@ async def async_download_file(
         NotImplementedError: The source cannot be converted to *store_as*.
         ValueError: Two members of a multi-member `.mszx` map to the same
             output name (raised before anything is written), the downloaded
-            size does not match the size the server announced, or the server
-            sent part of the file when it was not asked to.
+            size does not match the size the server announced, the server
+            sent part of the file when it was not asked to, or a ranged part
+            of a split download does not match the range it asked for.
     """
     if connections < 1:
         raise ValueError(f"connections must be >= 1, got {connections}")
@@ -367,8 +298,8 @@ async def async_download_file(
     # With several connections, a fresh download first probes with
     # `Range: bytes=0-0` to learn the size and whether ranges work.
     probe = connections > 1 and not offset
-    split_parts = 0
-    size = 0
+    # The file's size, once the probe shows it is worth splitting.
+    split_total: int | None = None
 
     try:
         async with optional_client(
@@ -410,16 +341,13 @@ async def async_download_file(
 
                     if probe and resp.status_code == 206:
                         probe = False
-                        content_range = _parse_content_range(
-                            resp.headers.get("content-range")
+                        match = re.fullmatch(
+                            r"bytes 0-0/(\d+)", resp.headers.get("content-range", "")
                         )
-                        if content_range is not None and not encoded:
-                            total, etag = content_range[2], resp_etag
-                            split_parts = min(connections, total // min_part_size)
-                        if split_parts >= 2:
+                        if match and not encoded and int(match[1]) >= 2 * min_part_size:
+                            split_total, etag = int(match[1]), resp_etag
                             break
                         # Too small to split (or no usable size): one GET.
-                        split_parts = 0
                         continue
 
                     if offset and resp.status_code == 206:
@@ -475,39 +403,51 @@ async def async_download_file(
 
                     if throttled:
                         throttled.flush()
+
+                    if total is not None and size != total:
+                        retain = False
+                        raise ValueError(
+                            f"Downloaded {size} bytes of {url}, but expected {total}"
+                        )
                 break
 
-            if split_parts:
-                assert total is not None
+            if split_total is not None:
+                parts = min(connections, split_total // min_part_size)
                 logger.debug(
-                    "Downloading %s in %d parts (%d bytes)", url, split_parts, total
+                    "Downloading %s in %d parts (%d bytes)", url, parts, split_total
                 )
                 # A split partial has holes, so it is never resumed.
                 retain = False
                 if progress_callback:
-                    progress_callback.on_total(total)
+                    progress_callback.on_total(split_total)
                 # If-Range makes every part fail if the file changes meanwhile.
-                part_headers = dict(headers)
-                if etag:
-                    part_headers["If-Range"] = etag
-                await _download_split(
-                    c,
-                    url,
-                    part_path,
-                    total,
-                    split_parts,
-                    headers=part_headers,
-                    timeout=timeout,
-                    chunk_size=chunk_size,
-                    throttled=throttled,
-                )
+                part_headers = {**headers, "If-Range": etag} if etag else headers
+                # Preallocate so every part can seek to its offset independently.
+                async with aiofiles.open(part_path, "wb") as f:
+                    await f.truncate(split_total)
+                step = -(-split_total // parts)  # ceil division
+                # The first failing part cancels the rest.
+                try:
+                    async with asyncio.TaskGroup() as tg:
+                        for start in range(0, split_total, step):
+                            tg.create_task(
+                                _download_range(
+                                    c,
+                                    url,
+                                    part_path,
+                                    start,
+                                    min(start + step, split_total) - 1,
+                                    split_total,
+                                    headers=part_headers,
+                                    timeout=timeout,
+                                    chunk_size=chunk_size,
+                                    throttled=throttled,
+                                )
+                            )
+                except ExceptionGroup as eg:
+                    raise eg.exceptions[0] from None
                 if throttled:
                     throttled.flush()
-                size = total
-
-        if total is not None and size != total:
-            retain = False
-            raise ValueError(f"Downloaded {size} bytes of {url}, but expected {total}")
 
         result = await plan.finalize(part_path)
         if not resume:
