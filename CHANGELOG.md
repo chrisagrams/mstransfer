@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/chrisagrams/mstransfer/compare/v0.3.2...v0.4.0) (2026-11-30)
+
+
+### Features
+
+* support split downloads via HTTP Range requests ([#50](https://github.com/chrisagrams/mstransfer/issues/50)) ([2758b73](https://github.com/chrisagrams/mstransfer/commit/2758b73ea4f5763fb3a89acbdfff378f52645a17))
+
+
+### Dependencies
+
+* bump the production-dependencies group across 1 directory with 2 updates ([#139](https://github.com/chrisagrams/mstransfer/issues/139)) ([cbad624](https://github.com/chrisagrams/mstransfer/commit/cbad62460c650c20f97eed9a788e12eccb3afe31))
+
 ## [0.3.2](https://github.com/chrisagrams/mstransfer/compare/v0.3.1...v0.3.2) (2026-11-25)
 
 
