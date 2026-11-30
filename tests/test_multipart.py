@@ -23,10 +23,6 @@ from mstransfer.server.state import PartError, TransferRegistry
 from mstransfer.store import MSFormat, StorePlan
 from tests.test_client import _live_server, _live_server_mzml  # noqa: F401
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 
 def _plan(output_dir: Path, filename: str) -> StorePlan:
     return StorePlan.for_upload(output_dir, filename, None, MSFormat.MSZ)
@@ -58,11 +54,6 @@ async def _put_part(
     client: httpx.AsyncClient, transfer_id: str, index: int, data: bytes
 ) -> httpx.Response:
     return await client.put(f"/v1/uploads/{transfer_id}/parts/{index}", content=data)
-
-
-# ---------------------------------------------------------------------------
-# TransferRegistry multipart bookkeeping
-# ---------------------------------------------------------------------------
 
 
 class TestRegistryMultipart:
@@ -155,11 +146,6 @@ class TestRegistryMultipart:
             reg.complete_multipart("t1")
         assert exc_info.value.status_code == 409
         assert "still uploading" in exc_info.value.detail
-
-
-# ---------------------------------------------------------------------------
-# Server routes (via ASGI transport)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -510,11 +496,6 @@ async def test_complete_record_missing(msz_app, msz_client):
     assert resp.status_code == 500
 
 
-# ---------------------------------------------------------------------------
-# Client helpers
-# ---------------------------------------------------------------------------
-
-
 class TestPlanPartSize:
     def test_single_connection(self):
         assert plan_part_size(100, 1, 10) is None
@@ -551,11 +532,6 @@ async def test_file_range_generator_stops_at_eof(tmp_path):
     path.write_bytes(bytes(range(20)))
     chunks = [c async for c in async_file_range_generator(path, 15, 50, chunk_size=4)]
     assert b"".join(chunks) == bytes(range(15, 20))
-
-
-# ---------------------------------------------------------------------------
-# Client end-to-end (live server)
-# ---------------------------------------------------------------------------
 
 
 async def _status(base_url: str, transfer_id: str) -> dict[str, object]:
@@ -702,11 +678,6 @@ class TestClientMultipart:
             )
         assert results[0].response is not None
         assert mock_send.call_args.kwargs["connections"] == 3
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 
 class TestCliConnections:

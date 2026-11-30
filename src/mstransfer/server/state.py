@@ -135,8 +135,6 @@ class TransferRegistry:
         self._records.move_to_end(transfer_id)
         return record
 
-    # -- multipart uploads -------------------------------------------------
-
     def create_multipart(
         self,
         transfer_id: str,
@@ -176,17 +174,16 @@ class TransferRegistry:
         range is simply overwritten), but two concurrent requests for the
         same part are rejected.
         """
-        upload, record = self._require_receiving(transfer_id)
-        assert record.parts is not None
-        if not 0 <= index < len(record.parts):
+        upload, record, parts = self._require_receiving(transfer_id)
+        if not 0 <= index < len(parts):
             raise PartError(
                 400,
-                f"Part {index} out of range (0..{len(record.parts) - 1})",
+                f"Part {index} out of range (0..{len(parts) - 1})",
             )
         if index in upload.in_flight:
             raise PartError(409, f"Part {index} is already being uploaded")
         upload.in_flight.add(index)
-        part = record.parts[index]
+        part = parts[index]
         self._set_part_bytes(record, part, 0)
         return upload, part
 
@@ -205,11 +202,10 @@ class TransferRegistry:
 
     def complete_multipart(self, transfer_id: str) -> MultipartUpload:
         """Verify every part is fully received and mark the transfer RECEIVED."""
-        upload, record = self._require_receiving(transfer_id)
-        assert record.parts is not None
+        upload, record, parts = self._require_receiving(transfer_id)
         if upload.in_flight:
             raise PartError(409, f"Parts still uploading: {sorted(upload.in_flight)}")
-        missing = [p.index for p in record.parts if not p.complete]
+        missing = [p.index for p in parts if not p.complete]
         if missing:
             raise PartError(409, f"Missing or incomplete parts: {missing}")
         record.state = TransferState.RECEIVED
@@ -218,7 +214,7 @@ class TransferRegistry:
 
     def abort_multipart(self, transfer_id: str, reason: str) -> MultipartUpload:
         """Mark a multipart upload as failed and drop its bookkeeping."""
-        upload, record = self._require_receiving(transfer_id)
+        upload, record, _ = self._require_receiving(transfer_id)
         record.state = TransferState.ERROR
         record.error = reason
         del self._multipart[transfer_id]
@@ -226,7 +222,13 @@ class TransferRegistry:
 
     def _require_receiving(
         self, transfer_id: str
-    ) -> tuple[MultipartUpload, TransferRecord]:
+    ) -> tuple[MultipartUpload, TransferRecord, list[PartStatus]]:
+        """Return a multipart upload that still accepts parts, with its parts.
+
+        Raises:
+            PartError: 404 if there is no such multipart upload, or 409 if
+                it was already completed or aborted.
+        """
         record = self.get(transfer_id)
         upload = self._multipart.get(transfer_id)
         if record is None or record.parts is None:
@@ -235,7 +237,7 @@ class TransferRegistry:
             raise PartError(
                 409, f"Transfer is not accepting parts (state={record.state.value})"
             )
-        return upload, record
+        return upload, record, record.parts
 
     @staticmethod
     def _set_part_bytes(record: TransferRecord, part: PartStatus, value: int) -> None:
