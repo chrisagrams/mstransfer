@@ -1,27 +1,28 @@
 from __future__ import annotations
 
-import asyncio
 import logging
-from pathlib import Path
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 import aiofiles
 import aiofiles.os
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
-from mscompress import MSZFile
+from fastapi.responses import FileResponse
 
 from mstransfer import __version__
 from mstransfer.server.models import (
+    ErrorResponse,
     FileListResponse,
     HealthResponse,
+    ServedFile,
     TransferRecord,
     TransferState,
     UploadResponse,
 )
+from mstransfer.store import MSFormat, StorePlan
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import Callable
 
     from mstransfer.server.state import AppState
 
@@ -37,20 +38,42 @@ logger = logging.getLogger(__name__)
 def make_router(
     auth_dep: Callable[..., Any] | None = None,
     state: AppState | None = None,
+    *,
+    upload_auth_dep: Callable[..., Any] | None = None,
+    download_auth_dep: Callable[..., Any] | None = None,
 ) -> APIRouter:
-    """Create the API router, optionally protecting routes with *auth_dep*.
+    """Create the API router, optionally protecting routes with auth dependencies.
 
-    Parameters
-    ----------
-    auth_dep:
-        Optional FastAPI dependency for authentication.
-    state:
-        Optional :class:`AppState` instance.  When provided the router
-        uses it directly (via a closure) instead of reading
-        ``request.app.state``.  This allows the router to be included
-        in a parent app with ``app.include_router(...)`` without
-        requiring the parent to set up ``app.state``.
+    Routes are split into two groups that can be protected separately:
+
+    - upload: `POST /upload` and `GET /transfer/{transfer_id}/status`
+    - download: `GET /files` and `GET /files/{filename}`
+
+    `GET /health` is never protected.
+
+    Args:
+        auth_dep: Optional FastAPI dependency applied to both groups.  Can't
+            be combined with *upload_auth_dep* or *download_auth_dep*.
+        state: Optional `AppState` instance.  When provided the router uses
+            it directly (via a closure) instead of reading
+            `request.app.state`.  This allows the router to be included in
+            a parent app with `app.include_router(...)` without requiring
+            the parent to set up `app.state`.
+        upload_auth_dep: Optional dependency for the upload group only.
+        download_auth_dep: Optional dependency for the download group only.
+
+    Raises:
+        TypeError: If *auth_dep* is combined with *upload_auth_dep* or
+            *download_auth_dep*.
     """
+    if auth_dep is not None:
+        if upload_auth_dep is not None or download_auth_dep is not None:
+            msg = (
+                "auth_dep can't be combined with upload_auth_dep or "
+                "download_auth_dep; pass the per-direction dependencies instead"
+            )
+            raise TypeError(msg)
+        upload_auth_dep = download_auth_dep = auth_dep
 
     if state is not None:
         _fixed = state
@@ -63,14 +86,22 @@ def make_router(
         state_dep = Depends(_state_from_app)
 
     router = APIRouter()
-    protected: list[Any] = [Depends(auth_dep)] if auth_dep else []
+    error: dict[str, Any] = {"model": ErrorResponse}
+
+    def _guard(
+        dep: Callable[..., Any] | None,
+    ) -> tuple[list[Any], dict[int | str, dict[str, Any]]]:
+        """Return the route dependencies and 401 response docs for *dep*."""
+        if dep is None:
+            return [], {}
+        return [Depends(dep)], {401: error}
+
+    upload_protected, upload_auth_errors = _guard(upload_auth_dep)
+    download_protected, download_auth_errors = _guard(download_auth_dep)
 
     @router.get("/health", response_model=HealthResponse)
     async def health(state: AppState = state_dep) -> HealthResponse:
-        """
-        Simple health check endpoint that returns the server status, version,
-          and storage configuration.
-        """
+        """Return the server status, version, and storage configuration."""
         return HealthResponse(
             status="ok",
             version=__version__,
@@ -80,14 +111,13 @@ def make_router(
     @router.get(
         "/transfer/{transfer_id}/status",
         response_model=TransferRecord,
-        dependencies=protected,
+        dependencies=upload_protected,
+        responses={**upload_auth_errors, 404: error},
     )
     async def transfer_status(
         transfer_id: str, state: AppState = state_dep
     ) -> TransferRecord:
-        """
-        Endpoint to check the status of an ongoing or completed transfer by its ID.
-        """
+        """Return the status of an ongoing or completed transfer by its ID."""
         # Get the corresponding transfer record from the registry.
         record = state.transfers.get(transfer_id)
 
@@ -96,17 +126,31 @@ def make_router(
             raise HTTPException(status_code=404, detail="Transfer not found")
         return record
 
-    @router.post("/upload", response_model=UploadResponse, dependencies=protected)
+    @router.post(
+        "/upload",
+        response_model=UploadResponse,
+        dependencies=upload_protected,
+        responses={**upload_auth_errors, 400: error, 409: error, 500: error},
+    )
     async def upload(request: Request, state: AppState = state_dep) -> UploadResponse:
-        """
-        Endpoint to handle file uploads. Expects the file content in the request body
-        and requires the following headers:
+        """Receive a file streamed in the request body.
 
-            - X-Transfer-ID: A unique identifier for the transfer.
-            - X-Original-Filename: The original filename of the uploaded file.
+        Requires the following headers:
 
-        The server will stream the incoming data to a file, update the transfer registry
-        with the progress, and optionally decompress if configured to do so.
+        - `X-Transfer-ID`: A unique identifier for the transfer.
+        - `X-Original-Filename`: The original filename of the uploaded file.
+
+        and optionally:
+
+        - `X-Source-Format`: `mzML`, `msz` or `mszx`. Inferred from the
+          filename extension when absent.
+
+        Responds 409 Conflict, before reading the request body, if the output
+        file already exists or another transfer is writing it.
+
+        The server will stream the incoming data to a file, update the transfer
+        registry with the progress, and optionally decompress if configured to
+        do so. MSZX archives are always stored as-is, regardless of `store_as`.
         """
         # Get the transfer ID, raise if missing.
         transfer_id = request.headers.get("X-Transfer-ID")
@@ -120,244 +164,159 @@ def make_router(
                 status_code=400, detail="Missing X-Original-Filename header"
             )
 
-        output_dir = state.output_dir
-        store_as = state.store_as
-        registry = state.transfers
-
-        # Create a new transfer record in the registry.
-        registry.create(transfer_id, original_filename)
-        logger.info("Receiving %s (transfer_id=%s)", original_filename, transfer_id)
-
-        # Use the filename stem for the output file.
-        stem = Path(original_filename).stem
-        msz_path = output_dir / f"{stem}.msz"
-        bytes_received = 0
-
-        # Stream the incoming data to a file asynchronously.
-        update_every = 64  # throttle registry updates to reduce lock overhead
-        chunk_count = 0
+        # Determine the payload format, raise if unrecognised.
+        # Without the header, the format is inferred from the filename.
+        source_header = request.headers.get("X-Source-Format")
         try:
-            async with aiofiles.open(msz_path, "wb") as f:
-                async for chunk in request.stream():
-                    await f.write(chunk)
-                    bytes_received += len(chunk)
-                    chunk_count += 1
-                    if chunk_count % update_every == 0:
-                        registry.update(transfer_id, bytes_received=bytes_received)
-
-            # Final update to ensure accurate total
-            registry.update(transfer_id, bytes_received=bytes_received)
-
-        except Exception as exc:
-            registry.update(transfer_id, state=TransferState.ERROR, error=str(exc))
+            source = (
+                MSFormat.from_header(source_header)
+                if source_header is not None
+                else None
+            )
+        except ValueError as exc:
             raise HTTPException(
-                status_code=500, detail=f"Error receiving data: {exc}"
+                status_code=400,
+                detail=f"Unsupported X-Source-Format: {source_header!r}",
             ) from exc
 
-        registry.update(transfer_id, state=TransferState.RECEIVED)
-        logger.info(
-            "Received %s (%d bytes, transfer_id=%s)",
-            original_filename,
-            bytes_received,
-            transfer_id,
+        registry = state.transfers
+        plan = StorePlan.for_upload(
+            state.output_dir, original_filename, source, MSFormat(state.store_as)
         )
 
-        if store_as == "msz":
-            # If we're storing as .msz, we're done at this point.
-            # Just update the registry with the final path and state.
-            registry.update(
-                transfer_id,
-                state=TransferState.DONE,
-                stored_as=str(msz_path),
-                bytes_received=bytes_received,
+        # Refuse an upload that would replace a stored file, or one another
+        # transfer is still writing, before any of the body is read.
+        existing = plan.existing()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{existing.name} already exists on the server",
             )
-        elif store_as == "mzml":
-            # If we need to decompress to .mzML, update the state and then
-            # offload the decompression to a thread to avoid blocking the event loop.
-            registry.update(transfer_id, state=TransferState.DECOMPRESSING)
+        dest = plan.final_dest
+        if not state.outputs.claim(dest):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{dest.name} is already being written by another transfer",
+            )
+        try:
+            # Create a new transfer record in the registry.
+            registry.create(transfer_id, original_filename)
+            logger.info("Receiving %s (transfer_id=%s)", original_filename, transfer_id)
+
+            # Stream the incoming data to a temp .part file so a partial upload
+            # is never visible under its final name.
+            part_path = plan.unique_part_path()
+            bytes_received = 0
+            update_every = 64  # throttle registry updates to reduce lock overhead
+            chunk_count = 0
             try:
-                # Open the .msz file
-                msz_file = MSZFile(str(msz_path).encode())
+                async with aiofiles.open(part_path, "wb") as f:
+                    async for chunk in request.stream():
+                        await f.write(chunk)
+                        bytes_received += len(chunk)
+                        chunk_count += 1
+                        if chunk_count % update_every == 0:
+                            registry.update(transfer_id, bytes_received=bytes_received)
 
-                # Construct the output path for the decompressed .mzML file
-                mzml_path = output_dir / f"{stem}.mzML"
+                # Final update to ensure accurate total
+                registry.update(transfer_id, bytes_received=bytes_received)
 
-                # Offload decompression to a thread to avoid blocking the event loop
-                await asyncio.to_thread(msz_file.decompress, str(mzml_path))
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                registry.update(transfer_id, state=TransferState.ERROR, error=str(exc))
+                raise HTTPException(
+                    status_code=500, detail=f"Error receiving data: {exc}"
+                ) from exc
 
-                # Clean up the original .msz file after successful decompression
-                await aiofiles.os.remove(str(msz_path))
+            registry.update(transfer_id, state=TransferState.RECEIVED)
+            logger.info(
+                "Received %s (%d bytes, transfer_id=%s)",
+                original_filename,
+                bytes_received,
+                transfer_id,
+            )
 
-                # Update the registry with the final state and path
-                # to the decompressed file
+            # Move the .part file into place, converting it if store_as asks for a
+            # different format.  Archives are always kept as-is (see for_upload).
+            if plan.conversion is not None:
+                registry.update(transfer_id, state=TransferState.DECOMPRESSING)
+            try:
+                stored = await plan.finalize(part_path)
                 registry.update(
                     transfer_id,
                     state=TransferState.DONE,
-                    stored_as=str(mzml_path),
+                    stored_as=str(stored),
                     bytes_received=bytes_received,
                 )
-                logger.info("Decompressed to %s", mzml_path)
             except Exception as exc:
                 # On error, update the registry w/ error and log the failure.
-                registry.update(
-                    transfer_id,
-                    state=TransferState.ERROR,
-                    error=str(exc),
+                part_path.unlink(missing_ok=True)
+                registry.update(transfer_id, state=TransferState.ERROR, error=str(exc))
+                logger.error("Storing %s failed: %s", transfer_id, exc)
+
+            # Return the final transfer record as the response.
+            final = registry.get(transfer_id)
+
+            # This should not be None,
+            #  however if it is, return a 500 error indicating an unexpected state.
+            if final is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unexpected error: transfer record missing after processing",
                 )
-                logger.error("Decompression failed for %s: %s", transfer_id, exc)
-
-        # Return the final transfer record as the response.
-        final = registry.get(transfer_id)
-
-        # This should not be None,
-        #  however if it is, return a 500 error indicating an unexpected state.
-        if final is None:
-            raise HTTPException(
-                status_code=500,
-                detail="Unexpected error: transfer record missing after processing",
+            return UploadResponse(
+                transfer_id=final.transfer_id,
+                filename=final.filename,
+                stored_as=final.stored_as,
+                state=final.state,
+                bytes_received=final.bytes_received,
             )
-        return UploadResponse(
-            transfer_id=final.transfer_id,
-            filename=final.filename,
-            stored_as=final.stored_as,
-            state=final.state,
-            bytes_received=final.bytes_received,
-        )
+        finally:
+            state.outputs.release(dest)
 
-    @router.get("/files", dependencies=protected)
+    @router.get(
+        "/files", dependencies=download_protected, responses=download_auth_errors
+    )
     async def list_files(state: AppState = state_dep) -> FileListResponse:
         """List all files available for download.
 
-        Note: ``response_model`` is intentionally omitted so that
-        custom :class:`~mstransfer.server.models.FileInfo` subclass
-        fields (added by a custom :class:`FileProvider`) are preserved
-        in the response via ``SerializeAsAny``.
+        Note: `response_model` is intentionally omitted so that
+        custom `FileInfo` subclass
+        fields (added by a custom `FileProvider`) are preserved
+        in the response via `SerializeAsAny`.
         """
         files = await state.files.list_files()
         return FileListResponse(files=files)
 
-    @router.get("/files/{filename}", dependencies=protected, response_model=None)
-    async def download_file(
-        filename: str, request: Request, state: AppState = state_dep
-    ) -> StreamingResponse | Response:
+    @router.get(
+        "/files/{filename}",
+        dependencies=download_protected,
+        responses={**download_auth_errors, 404: error},
+    )
+    async def download_file(filename: str, state: AppState = state_dep) -> FileResponse:
         """Download a single file by name.
 
-        Supports single-range ``Range: bytes=...`` requests (``a-b``,
-        ``a-`` and suffix ``-n``), answering with ``206 Partial Content``.
-        Unsatisfiable ranges get ``416``.  Multi-range requests and
-        malformed headers are ignored and the full file is returned.
+        Supports byte `Range` requests (`206`/`416`) and `If-Range`,
+        and sends `ETag` and `Last-Modified` validators, so an
+        interrupted download can be resumed.
         """
-        path = await state.files.get_file(filename)
-        if path is None:
+        served = await state.files.get_file(filename)
+        if served is None:
             raise HTTPException(status_code=404, detail="File not found")
+        if isinstance(served, ServedFile):
+            path, name = served.path, served.name
+        else:
+            path, name = served, served.name
 
         stat = await aiofiles.os.stat(path)
-        size = stat.st_size
         content_type = (
             "application/xml"
-            if path.suffix.lower() == ".mzml"
+            if PurePath(name).suffix.lower() == ".mzml"
             else "application/octet-stream"
         )
-        headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Disposition": f'attachment; filename="{path.name}"',
-        }
 
-        range_header = request.headers.get("range")
-        byte_range = _parse_range(range_header, size) if range_header else None
-
-        if byte_range == _UNSATISFIABLE:
-            return Response(
-                status_code=416,
-                headers={**headers, "Content-Range": f"bytes */{size}"},
-            )
-
-        if byte_range is not None:
-            start, end = byte_range
-            length = end - start + 1
-            return StreamingResponse(
-                _stream_file(path, start=start, length=length),
-                status_code=206,
-                media_type=content_type,
-                headers={
-                    **headers,
-                    "Content-Length": str(length),
-                    "Content-Range": f"bytes {start}-{end}/{size}",
-                },
-            )
-
-        return StreamingResponse(
-            _stream_file(path),
-            media_type=content_type,
-            headers={**headers, "Content-Length": str(size)},
+        return FileResponse(
+            path, media_type=content_type, filename=name, stat_result=stat
         )
 
     return router
-
-
-# Sentinel returned by _parse_range for a syntactically valid but
-# unsatisfiable range (answered with 416).
-_UNSATISFIABLE: tuple[int, int] = (-1, -1)
-
-
-def _parse_range(header: str, size: int) -> tuple[int, int] | None:
-    """Parse a single ``bytes=`` range against a file of *size* bytes.
-
-    Returns an inclusive ``(start, end)`` tuple, :data:`_UNSATISFIABLE`
-    when the range cannot be served, or *None* when the header should be
-    ignored (unknown unit, malformed, or multi-range) and the full file
-    returned instead.
-    """
-    unit, _, spec = header.partition("=")
-    if unit.strip().lower() != "bytes" or not spec or "," in spec:
-        return None
-
-    first, sep, last = spec.strip().partition("-")
-    if not sep:
-        return None
-    first, last = first.strip(), last.strip()
-    if (first and not first.isdigit()) or (last and not last.isdigit()):
-        return None
-
-    if not first:
-        # Suffix range: the final *n* bytes of the file.
-        if not last:
-            return None
-        suffix = int(last)
-        if suffix == 0 or size == 0:
-            return _UNSATISFIABLE
-        return max(size - suffix, 0), size - 1
-
-    start = int(first)
-    if last and int(last) < start:
-        return None
-    if start >= size:
-        return _UNSATISFIABLE
-    end = int(last) if last else size - 1
-    return start, min(end, size - 1)
-
-
-async def _stream_file(
-    path: Path,
-    chunk_size: int = 1_048_576,
-    *,
-    start: int = 0,
-    length: int | None = None,
-) -> AsyncGenerator[bytes, None]:
-    """Async generator that reads a file in chunks.
-
-    When *length* is given, only ``length`` bytes starting at *start*
-    are yielded.
-    """
-    remaining = length
-    async with aiofiles.open(path, "rb") as f:
-        if start:
-            await f.seek(start)
-        while remaining is None or remaining > 0:
-            to_read = chunk_size if remaining is None else min(chunk_size, remaining)
-            chunk = await f.read(to_read)
-            if not chunk:
-                break
-            if remaining is not None:
-                remaining -= len(chunk)
-            yield chunk
