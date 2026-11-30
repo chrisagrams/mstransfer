@@ -66,6 +66,14 @@ def parse_target(target: str) -> str:
     return f"http://{target}:{default_port}"
 
 
+def _positive_int(value: str) -> int:
+    """Parse an argparse integer that must be >= 1."""
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {number}")
+    return number
+
+
 def describe_error(exc: Exception) -> str:
     """Describe a per-file failure, preferring the server's `detail`.
 
@@ -184,7 +192,8 @@ def cmd_upload(args: argparse.Namespace) -> None:
 
     console.print(
         f"Sending [bold]{len(file_paths)}[/] file(s) to "
-        f"[cyan]{base_url}[/] (parallel={args.parallel})"
+        f"[cyan]{base_url}[/] (parallel={args.parallel}, "
+        f"connections={args.connections})"
     )
 
     display = UploadProgressDisplay(len(file_paths))
@@ -201,6 +210,7 @@ def cmd_upload(args: argparse.Namespace) -> None:
                 progress=display,
                 api_key=args.api_key,
                 client=client,
+                connections=args.connections,
             )
 
     try:
@@ -401,6 +411,16 @@ def main() -> None:
         type=int,
         default=4,
         help="Concurrent uploads (default: 4)",
+    )
+    sp.add_argument(
+        "--connections",
+        "-c",
+        type=_positive_int,
+        default=1,
+        help=(
+            "Concurrent connections per MSZ/MSZX file; large files are split "
+            "into parts uploaded in parallel (default: 1)"
+        ),
     )
     sp.add_argument(
         "--chunk-size",

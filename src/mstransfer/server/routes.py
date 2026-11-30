@@ -11,18 +11,24 @@ from fastapi.responses import FileResponse
 
 from mstransfer import __version__
 from mstransfer.server.models import (
+    MAX_UPLOAD_PARTS,
     ErrorResponse,
     FileListResponse,
     HealthResponse,
+    MultipartInitRequest,
+    MultipartInitResponse,
+    PartUploadResponse,
     ServedFile,
     TransferRecord,
     TransferState,
     UploadResponse,
 )
+from mstransfer.server.state import PartError
 from mstransfer.store import MSFormat, StorePlan
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from mstransfer.server.state import AppState
 
@@ -46,7 +52,8 @@ def make_router(
 
     Routes are split into two groups that can be protected separately:
 
-    - upload: `POST /upload` and `GET /transfer/{transfer_id}/status`
+    - upload: `POST /upload`, the multipart `/uploads` routes, and
+      `GET /transfer/{transfer_id}/status`
     - download: `GET /files` and `GET /files/{filename}`
 
     `GET /health` is never protected.
@@ -236,43 +243,251 @@ def make_router(
                 transfer_id,
             )
 
-            # Move the .part file into place, converting it if store_as asks for a
-            # different format.  Archives are always kept as-is (see for_upload).
-            if plan.conversion is not None:
-                registry.update(transfer_id, state=TransferState.DECOMPRESSING)
-            try:
-                stored = await plan.finalize(part_path)
-                registry.update(
-                    transfer_id,
-                    state=TransferState.DONE,
-                    stored_as=str(stored),
-                    bytes_received=bytes_received,
-                )
-            except Exception as exc:
-                # On error, update the registry w/ error and log the failure.
-                part_path.unlink(missing_ok=True)
-                registry.update(transfer_id, state=TransferState.ERROR, error=str(exc))
-                logger.error("Storing %s failed: %s", transfer_id, exc)
-
-            # Return the final transfer record as the response.
-            final = registry.get(transfer_id)
-
-            # This should not be None,
-            #  however if it is, return a 500 error indicating an unexpected state.
-            if final is None:
-                raise HTTPException(
-                    status_code=500,
-                    detail="Unexpected error: transfer record missing after processing",
-                )
-            return UploadResponse(
-                transfer_id=final.transfer_id,
-                filename=final.filename,
-                stored_as=final.stored_as,
-                state=final.state,
-                bytes_received=final.bytes_received,
+            return await _finalize_upload(
+                state, transfer_id, plan, part_path, bytes_received
             )
         finally:
             state.outputs.release(dest)
+
+    @router.post(
+        "/uploads",
+        response_model=MultipartInitResponse,
+        dependencies=upload_protected,
+        responses={**upload_auth_errors, 400: error, 409: error, 500: error},
+    )
+    async def init_multipart_upload(
+        body: MultipartInitRequest, state: AppState = state_dep
+    ) -> MultipartInitResponse:
+        """Initiate a multipart upload of an MSZ / MSZX file of known size.
+
+        The file is split into `part_size` byte parts, which may be sent
+        concurrently and in any order with `PUT /uploads/{id}/parts/{n}`,
+        then stored with `POST /uploads/{id}/complete`.  The format is
+        inferred from *filename*.
+
+        Like `POST /upload`, responds 409 if the output file already exists
+        or another transfer is writing it.  The output stays reserved until
+        the upload is completed or aborted.
+        """
+        registry = state.transfers
+
+        # Refuse to clobber an existing transfer with the same ID.
+        if registry.get(body.transfer_id) is not None:
+            raise HTTPException(status_code=409, detail="Transfer ID already exists")
+
+        part_count = -(-body.total_size // body.part_size)  # ceil division
+        if part_count > MAX_UPLOAD_PARTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many parts ({part_count} > {MAX_UPLOAD_PARTS}); "
+                "increase part_size",
+            )
+
+        plan = StorePlan.for_upload(
+            state.output_dir, body.filename, None, MSFormat(state.store_as)
+        )
+        existing = plan.existing()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{existing.name} already exists on the server",
+            )
+        dest = plan.final_dest
+        if not state.outputs.claim(dest):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{dest.name} is already being written by another transfer",
+            )
+
+        # Register before awaiting so a concurrent init with the same ID fails.
+        part_path = plan.unique_part_path()
+        registry.create_multipart(
+            body.transfer_id,
+            body.filename,
+            plan=plan,
+            path=part_path,
+            total_size=body.total_size,
+            part_size=body.part_size,
+        )
+
+        # Preallocate the .part file (sparse where the filesystem supports it)
+        # so each part can be written in place at its offset.
+        try:
+            async with aiofiles.open(part_path, "wb") as f:
+                await f.truncate(body.total_size)
+        except Exception as exc:
+            registry.abort_multipart(body.transfer_id, reason=str(exc))
+            part_path.unlink(missing_ok=True)
+            state.outputs.release(dest)
+            raise HTTPException(
+                status_code=500, detail=f"Error allocating file: {exc}"
+            ) from exc
+
+        logger.info(
+            "Receiving %s in %d part(s) (%d bytes, transfer_id=%s)",
+            body.filename,
+            part_count,
+            body.total_size,
+            body.transfer_id,
+        )
+        return MultipartInitResponse(
+            transfer_id=body.transfer_id,
+            filename=body.filename,
+            total_size=body.total_size,
+            part_size=body.part_size,
+            part_count=part_count,
+        )
+
+    @router.put(
+        "/uploads/{transfer_id}/parts/{index}",
+        response_model=PartUploadResponse,
+        dependencies=upload_protected,
+        responses={
+            **upload_auth_errors,
+            400: error,
+            404: error,
+            409: error,
+            500: error,
+        },
+    )
+    async def upload_part(
+        transfer_id: str,
+        index: int,
+        request: Request,
+        state: AppState = state_dep,
+    ) -> PartUploadResponse:
+        """Receive part *index* of a multipart upload.
+
+        The body must be exactly the bytes of that part's range.  Re-sending
+        a part overwrites it, so retries are safe; concurrent requests for
+        the same part are rejected with 409.
+        """
+        registry = state.transfers
+        try:
+            upload, part = registry.begin_part(transfer_id, index)
+        except PartError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+        received = 0
+        try:
+            # Reject a mismatched body size up front when the client declares it.
+            declared = request.headers.get("Content-Length")
+            if declared is not None and declared != str(part.size):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Part {index} must be {part.size} bytes "
+                    f"(Content-Length: {declared})",
+                )
+
+            update_every = 64  # throttle registry updates
+            chunk_count = 0
+            async with aiofiles.open(upload.path, "r+b") as f:
+                await f.seek(part.offset)
+                async for chunk in request.stream():
+                    # Never write past this part's range into a neighbouring part.
+                    if received + len(chunk) > part.size:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Part {index} exceeds expected size "
+                            f"of {part.size} bytes",
+                        )
+                    await f.write(chunk)
+                    received += len(chunk)
+                    chunk_count += 1
+                    if chunk_count % update_every == 0:
+                        registry.update_part(transfer_id, index, received)
+
+            if received != part.size:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Part {index} incomplete: received {received} "
+                    f"of {part.size} bytes",
+                )
+
+            # The upload may have been aborted while this part was streaming.
+            if registry.get_multipart(transfer_id) is not upload:
+                raise HTTPException(
+                    status_code=409, detail="Transfer is no longer accepting parts"
+                )
+            registry.update_part(transfer_id, index, received)
+
+        except HTTPException:
+            registry.update_part(transfer_id, index, 0)
+            raise
+        except Exception as exc:
+            registry.update_part(transfer_id, index, 0)
+            raise HTTPException(
+                status_code=500, detail=f"Error receiving part {index}: {exc}"
+            ) from exc
+        finally:
+            registry.end_part(transfer_id, index)
+
+        return PartUploadResponse(
+            transfer_id=transfer_id,
+            index=index,
+            offset=part.offset,
+            size=part.size,
+            bytes_received=received,
+        )
+
+    @router.post(
+        "/uploads/{transfer_id}/complete",
+        response_model=UploadResponse,
+        dependencies=upload_protected,
+        responses={**upload_auth_errors, 404: error, 409: error, 500: error},
+    )
+    async def complete_multipart_upload(
+        transfer_id: str, state: AppState = state_dep
+    ) -> UploadResponse:
+        """Finish a multipart upload.
+
+        Fails with 409 unless every part has been fully received.  On
+        success the file is stored exactly like a single-stream
+        `POST /upload`, converted if `store_as` asks for it.
+        """
+        registry = state.transfers
+        try:
+            upload = registry.complete_multipart(transfer_id)
+        except PartError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+        logger.info(
+            "Received %s (%d bytes, transfer_id=%s)",
+            upload.plan.dest.name,
+            upload.total_size,
+            transfer_id,
+        )
+        try:
+            return await _finalize_upload(
+                state, transfer_id, upload.plan, upload.path, upload.total_size
+            )
+        finally:
+            state.outputs.release(upload.plan.final_dest)
+
+    @router.delete(
+        "/uploads/{transfer_id}",
+        response_model=TransferRecord,
+        dependencies=upload_protected,
+        responses={**upload_auth_errors, 404: error, 409: error},
+    )
+    async def abort_multipart_upload(
+        transfer_id: str, state: AppState = state_dep
+    ) -> TransferRecord:
+        """Abort a multipart upload, marking it ERROR and removing partial data."""
+        registry = state.transfers
+        try:
+            upload = registry.abort_multipart(transfer_id, reason="Aborted by client")
+        except PartError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+        upload.path.unlink(missing_ok=True)
+        state.outputs.release(upload.plan.final_dest)
+        logger.info("Aborted multipart upload (transfer_id=%s)", transfer_id)
+
+        record = registry.get(transfer_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Transfer not found")
+        return record
 
     @router.get(
         "/files", dependencies=download_protected, responses=download_auth_errors
@@ -322,3 +537,52 @@ def make_router(
         return response
 
     return router
+
+
+async def _finalize_upload(
+    state: AppState,
+    transfer_id: str,
+    plan: StorePlan,
+    part_path: Path,
+    bytes_received: int,
+) -> UploadResponse:
+    """Store a fully received upload and build the response.
+
+    Moves *part_path* into place, converting it if `store_as` asks for a
+    different format; archives are always kept as-is (see `for_upload`).
+    Shared by the single-stream and multipart upload paths.
+    """
+    registry = state.transfers
+    if plan.conversion is not None:
+        registry.update(transfer_id, state=TransferState.DECOMPRESSING)
+    try:
+        stored = await plan.finalize(part_path)
+        registry.update(
+            transfer_id,
+            state=TransferState.DONE,
+            stored_as=str(stored),
+            bytes_received=bytes_received,
+        )
+    except Exception as exc:
+        # On error, update the registry w/ error and log the failure.
+        part_path.unlink(missing_ok=True)
+        registry.update(transfer_id, state=TransferState.ERROR, error=str(exc))
+        logger.error("Storing %s failed: %s", transfer_id, exc)
+
+    # Return the final transfer record as the response.
+    final = registry.get(transfer_id)
+
+    # This should not be None,
+    #  however if it is, return a 500 error indicating an unexpected state.
+    if final is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Unexpected error: transfer record missing after processing",
+        )
+    return UploadResponse(
+        transfer_id=final.transfer_id,
+        filename=final.filename,
+        stored_as=final.stored_as,
+        state=final.state,
+        bytes_received=final.bytes_received,
+    )
