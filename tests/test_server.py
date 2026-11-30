@@ -856,6 +856,54 @@ async def test_download_auth_required(authed_client):
     assert resp.status_code == 401
 
 
+@pytest.fixture()
+def range_payload(tmp_output, test_msz) -> bytes:
+    """Place test.msz in the server's output dir and return its bytes."""
+    payload = test_msz.read_bytes()
+    (tmp_output / "test.msz").write_bytes(payload)
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_download_range_end_clamped_to_size(msz_client, range_payload):
+    """An end position past EOF is clamped to the last byte."""
+    size = len(range_payload)
+    resp = await msz_client.get(
+        "/v1/files/test.msz", headers={"Range": f"bytes=10-{size + 1000}"}
+    )
+    assert resp.status_code == 206
+    assert resp.content == range_payload[10:]
+    assert resp.headers["content-range"] == f"bytes 10-{size - 1}/{size}"
+
+
+@pytest.mark.asyncio
+async def test_download_suffix_larger_than_file(msz_client, range_payload):
+    """A suffix longer than the file returns the whole file as 206."""
+    size = len(range_payload)
+    resp = await msz_client.get(
+        "/v1/files/test.msz", headers={"Range": f"bytes=-{size * 2}"}
+    )
+    assert resp.status_code == 206
+    assert resp.content == range_payload
+    assert resp.headers["content-range"] == f"bytes 0-{size - 1}/{size}"
+
+
+@pytest.mark.asyncio
+async def test_download_range_on_empty_file(msz_client, tmp_output):
+    """Any range on an empty file is unsatisfiable."""
+    (tmp_output / "empty.msz").write_bytes(b"")
+    resp = await msz_client.get("/v1/files/empty.msz", headers={"Range": "bytes=0-"})
+    assert resp.status_code == 416
+    assert resp.headers["content-range"] == "bytes */0"
+
+
+@pytest.mark.asyncio
+async def test_download_range_auth_required(authed_client):
+    """Ranged downloads still require auth when configured."""
+    resp = await authed_client.get("/v1/files/test.msz", headers={"Range": "bytes=0-9"})
+    assert resp.status_code == 401
+
+
 # ---------------------------------------------------------------------------
 # ServedFile: serving a file under a name other than its stored name
 # ---------------------------------------------------------------------------
