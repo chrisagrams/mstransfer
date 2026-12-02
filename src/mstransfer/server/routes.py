@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import aiofiles
 import aiofiles.os
@@ -38,32 +38,26 @@ logger = logging.getLogger(__name__)
 _ERROR: dict[str, Any] = {"model": ErrorResponse}
 
 
-class _Guard(NamedTuple):
-    """Route dependencies and 401 response docs for an optional auth dependency."""
-
-    dependencies: list[Any]
-    responses: dict[int | str, dict[str, Any]]
-
-    @classmethod
-    def of(cls, dep: Callable[..., Any] | None) -> _Guard:
-        if dep is None:
-            return cls([], {})
-        return cls([Depends(dep)], {401: _ERROR})
-
-
 def _state_dependency(state: AppState | None) -> Any:
-    """Resolve to *state* if given, else to the including app's `app.state`.
+    """Return the dependency that routes get their `AppState` from.
 
-    Typed `Any`, as FastAPI types `Depends()`, so it can default a parameter.
+    That is *state* if given, else the including app's `app.state`.  Returns
+    `Any` because FastAPI types `Depends()` as `Any`, so that it can be a
+    parameter's default.
     """
     if state is None:
         return Depends(_state_from_app)
-    _fixed = state
+    return Depends(lambda: state)
 
-    def _get_state() -> AppState:
-        return _fixed
 
-    return Depends(_get_state)
+def _group(auth_dep: Callable[..., Any] | None) -> APIRouter:
+    """Return an empty router whose routes all require *auth_dep*, if given.
+
+    The 401 it can raise is documented on every route.
+    """
+    if auth_dep is None:
+        return APIRouter()
+    return APIRouter(dependencies=[Depends(auth_dep)], responses={401: _ERROR})
 
 
 def make_router(
@@ -108,10 +102,9 @@ def make_router(
         upload_auth_dep = download_auth_dep = auth_dep
 
     state_dep = _state_dependency(state)
-    router = APIRouter()
-    _add_health(router, state_dep)
-    _add_upload_routes(router, state_dep, _Guard.of(upload_auth_dep))
-    _add_download_routes(router, state_dep, _Guard.of(download_auth_dep))
+    router = _health_routes(state_dep)
+    router.include_router(_upload_routes(state_dep, upload_auth_dep))
+    router.include_router(_download_routes(state_dep, download_auth_dep))
     return router
 
 
@@ -127,9 +120,8 @@ def make_upload_router(
     `make_router`.
     """
     state_dep = _state_dependency(state)
-    router = APIRouter()
-    _add_health(router, state_dep)
-    _add_upload_routes(router, state_dep, _Guard.of(auth_dep))
+    router = _health_routes(state_dep)
+    router.include_router(_upload_routes(state_dep, auth_dep))
     return router
 
 
@@ -144,13 +136,15 @@ def make_download_router(
     as for `make_router`.
     """
     state_dep = _state_dependency(state)
-    router = APIRouter()
-    _add_health(router, state_dep)
-    _add_download_routes(router, state_dep, _Guard.of(auth_dep))
+    router = _health_routes(state_dep)
+    router.include_router(_download_routes(state_dep, auth_dep))
     return router
 
 
-def _add_health(router: APIRouter, state_dep: Any) -> None:
+def _health_routes(state_dep: Any) -> APIRouter:
+    """`GET /health`, never protected."""
+    router = APIRouter()
+
     @router.get("/health", response_model=HealthResponse)
     async def health(state: AppState = state_dep) -> HealthResponse:
         """Return the server status, version, and storage configuration."""
@@ -160,16 +154,18 @@ def _add_health(router: APIRouter, state_dep: Any) -> None:
             store_as=state.store_as,
         )
 
+    return router
 
-def _add_upload_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> None:
-    upload_protected, upload_auth_errors = guard
+
+def _upload_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRouter:
+    """`POST /upload` and `GET /transfer/{transfer_id}/status`."""
+    router = _group(auth_dep)
     error = _ERROR
 
     @router.get(
         "/transfer/{transfer_id}/status",
         response_model=TransferRecord,
-        dependencies=upload_protected,
-        responses={**upload_auth_errors, 404: error},
+        responses={404: error},
     )
     async def transfer_status(
         transfer_id: str, state: AppState = state_dep
@@ -186,8 +182,7 @@ def _add_upload_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> None
     @router.post(
         "/upload",
         response_model=UploadResponse,
-        dependencies=upload_protected,
-        responses={**upload_auth_errors, 400: error, 409: error, 500: error},
+        responses={400: error, 409: error, 500: error},
     )
     async def upload(request: Request, state: AppState = state_dep) -> UploadResponse:
         """Receive a file streamed in the request body.
@@ -331,14 +326,15 @@ def _add_upload_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> None
         finally:
             state.outputs.release(dest)
 
+    return router
 
-def _add_download_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> None:
-    download_protected, download_auth_errors = guard
+
+def _download_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRouter:
+    """`GET /files` and `GET /files/{filename}`."""
+    router = _group(auth_dep)
     error = _ERROR
 
-    @router.get(
-        "/files", dependencies=download_protected, responses=download_auth_errors
-    )
+    @router.get("/files")
     async def list_files(state: AppState = state_dep) -> FileListResponse:
         """List all files available for download.
 
@@ -352,8 +348,7 @@ def _add_download_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> No
 
     @router.get(
         "/files/{filename}",
-        dependencies=download_protected,
-        responses={**download_auth_errors, 404: error},
+        responses={404: error},
     )
     async def download_file(filename: str, state: AppState = state_dep) -> FileResponse:
         """Download a single file by name.
@@ -382,3 +377,5 @@ def _add_download_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> No
         )
         response.chunk_size = 1024 * 1024
         return response
+
+    return router
