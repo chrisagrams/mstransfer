@@ -35,6 +35,9 @@ def _state_from_app(request: Request) -> AppState:
 logger = logging.getLogger(__name__)
 
 
+_ERROR: dict[str, Any] = {"model": ErrorResponse}
+
+
 def make_router(
     auth_dep: Callable[..., Any] | None = None,
     state: AppState | None = None,
@@ -49,7 +52,8 @@ def make_router(
     - upload: `POST /upload` and `GET /transfer/{transfer_id}/status`
     - download: `GET /files` and `GET /files/{filename}`
 
-    `GET /health` is never protected.
+    `GET /health` is never protected.  To serve only one group, use
+    `make_upload_router` or `make_download_router`.
 
     Args:
         auth_dep: Optional FastAPI dependency applied to both groups.  Can't
@@ -75,44 +79,76 @@ def make_router(
             raise TypeError(msg)
         upload_auth_dep = download_auth_dep = auth_dep
 
-    if state is not None:
-        _fixed = state
-
-        def _get_state() -> AppState:
-            return _fixed
-
-        state_dep = Depends(_get_state)
-    else:
-        state_dep = Depends(_state_from_app)
-
+    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
     router = APIRouter()
-    error: dict[str, Any] = {"model": ErrorResponse}
-
-    def _guard(
-        dep: Callable[..., Any] | None,
-    ) -> tuple[list[Any], dict[int | str, dict[str, Any]]]:
-        """Return the route dependencies and 401 response docs for *dep*."""
-        if dep is None:
-            return [], {}
-        return [Depends(dep)], {401: error}
-
-    upload_protected, upload_auth_errors = _guard(upload_auth_dep)
-    download_protected, download_auth_errors = _guard(download_auth_dep)
 
     @router.get("/health", response_model=HealthResponse)
     async def health(state: AppState = state_dep) -> HealthResponse:
         """Return the server status, version, and storage configuration."""
-        return HealthResponse(
-            status="ok",
-            version=__version__,
-            store_as=state.store_as,
-        )
+        return HealthResponse(status="ok", version=__version__, store_as=state.store_as)
+
+    router.include_router(_upload_routes(state_dep, upload_auth_dep))
+    router.include_router(_download_routes(state_dep, download_auth_dep))
+    return router
+
+
+def make_upload_router(
+    auth_dep: Callable[..., Any] | None = None,
+    state: AppState | None = None,
+) -> APIRouter:
+    """Create a router with only the upload routes, plus `GET /health`.
+
+    `POST /upload` and `GET /transfer/{transfer_id}/status`, protected by
+    *auth_dep* if given.  For an app that receives files but serves
+    downloads some other way, or not at all.  *state* is as for
+    `make_router`.
+    """
+    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
+    router = APIRouter()
+
+    @router.get("/health", response_model=HealthResponse)
+    async def health(state: AppState = state_dep) -> HealthResponse:
+        """Return the server status, version, and storage configuration."""
+        return HealthResponse(status="ok", version=__version__, store_as=state.store_as)
+
+    router.include_router(_upload_routes(state_dep, auth_dep))
+    return router
+
+
+def make_download_router(
+    auth_dep: Callable[..., Any] | None = None,
+    state: AppState | None = None,
+) -> APIRouter:
+    """Create a router with only the download routes, plus `GET /health`.
+
+    `GET /files` and `GET /files/{filename}`, protected by *auth_dep* if
+    given.  For an app that serves files but takes no uploads.  *state* is
+    as for `make_router`.
+    """
+    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
+    router = APIRouter()
+
+    @router.get("/health", response_model=HealthResponse)
+    async def health(state: AppState = state_dep) -> HealthResponse:
+        """Return the server status, version, and storage configuration."""
+        return HealthResponse(status="ok", version=__version__, store_as=state.store_as)
+
+    router.include_router(_download_routes(state_dep, auth_dep))
+    return router
+
+
+def _upload_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRouter:
+    """`POST /upload` and `GET /transfer/{transfer_id}/status`."""
+    router = APIRouter(
+        dependencies=[Depends(auth_dep)] if auth_dep else [],
+        responses={401: _ERROR} if auth_dep else {},
+    )
+    error = _ERROR
 
     @router.get(
         "/transfer/{transfer_id}/status",
         response_model=TransferRecord,
-        dependencies=upload_protected,
-        responses={**upload_auth_errors, 404: error},
+        responses={404: error},
     )
     async def transfer_status(
         transfer_id: str, state: AppState = state_dep
@@ -129,8 +165,7 @@ def make_router(
     @router.post(
         "/upload",
         response_model=UploadResponse,
-        dependencies=upload_protected,
-        responses={**upload_auth_errors, 400: error, 409: error, 500: error},
+        responses={400: error, 409: error, 500: error},
     )
     async def upload(request: Request, state: AppState = state_dep) -> UploadResponse:
         """Receive a file streamed in the request body.
@@ -274,9 +309,18 @@ def make_router(
         finally:
             state.outputs.release(dest)
 
-    @router.get(
-        "/files", dependencies=download_protected, responses=download_auth_errors
+    return router
+
+
+def _download_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRouter:
+    """`GET /files` and `GET /files/{filename}`."""
+    router = APIRouter(
+        dependencies=[Depends(auth_dep)] if auth_dep else [],
+        responses={401: _ERROR} if auth_dep else {},
     )
+    error = _ERROR
+
+    @router.get("/files")
     async def list_files(state: AppState = state_dep) -> FileListResponse:
         """List all files available for download.
 
@@ -290,8 +334,7 @@ def make_router(
 
     @router.get(
         "/files/{filename}",
-        dependencies=download_protected,
-        responses={**download_auth_errors, 404: error},
+        responses={404: error},
     )
     async def download_file(filename: str, state: AppState = state_dep) -> FileResponse:
         """Download a single file by name.
