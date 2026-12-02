@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/chrisagrams/mstransfer/compare/v0.4.0...v0.5.0) (2026-12-02)
+
+
+### Features
+
+* **server:** add make_upload_router and make_download_router ([#147](https://github.com/chrisagrams/mstransfer/issues/147)) ([0879fc6](https://github.com/chrisagrams/mstransfer/commit/0879fc65c1ceea22b1267760081663a627e864d7))
+
+
+### Dependencies
+
+* bump filelock from 4.3.1 to 4.3.2 in the production-dependencies group ([#145](https://github.com/chrisagrams/mstransfer/issues/145)) ([73343be](https://github.com/chrisagrams/mstransfer/commit/73343be890110188f2c235ec05da80d18dac7c46))
+
 ## [0.4.0](https://github.com/chrisagrams/mstransfer/compare/v0.3.2...v0.4.0) (2026-11-30)
 
 
