@@ -38,18 +38,6 @@ logger = logging.getLogger(__name__)
 _ERROR: dict[str, Any] = {"model": ErrorResponse}
 
 
-def _state_dependency(state: AppState | None) -> Any:
-    """Return the dependency that routes get their `AppState` from.
-
-    That is *state* if given, else the including app's `app.state`.  Returns
-    `Any` because FastAPI types `Depends()` as `Any`, so that it can be a
-    parameter's default.
-    """
-    if state is None:
-        return Depends(_state_from_app)
-    return Depends(lambda: state)
-
-
 def make_router(
     auth_dep: Callable[..., Any] | None = None,
     state: AppState | None = None,
@@ -91,7 +79,7 @@ def make_router(
             raise TypeError(msg)
         upload_auth_dep = download_auth_dep = auth_dep
 
-    state_dep = _state_dependency(state)
+    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
     router = _health_routes(state_dep)
     router.include_router(_upload_routes(state_dep, upload_auth_dep))
     router.include_router(_download_routes(state_dep, download_auth_dep))
@@ -109,7 +97,7 @@ def make_upload_router(
     downloads some other way, or not at all.  *state* is as for
     `make_router`.
     """
-    state_dep = _state_dependency(state)
+    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
     router = _health_routes(state_dep)
     router.include_router(_upload_routes(state_dep, auth_dep))
     return router
@@ -125,7 +113,7 @@ def make_download_router(
     given.  For an app that serves files but takes no uploads.  *state* is
     as for `make_router`.
     """
-    state_dep = _state_dependency(state)
+    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
     router = _health_routes(state_dep)
     router.include_router(_download_routes(state_dep, auth_dep))
     return router
