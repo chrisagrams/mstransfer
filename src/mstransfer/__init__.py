@@ -10,7 +10,11 @@ from mstransfer.server.auth import (
     NoAuthProvider,
     make_auth_dependency,
 )
-from mstransfer.server.routes import make_router
+from mstransfer.server.routes import (
+    make_download_router,
+    make_router,
+    make_upload_router,
+)
 from mstransfer.server.state import AppState
 
 __all__ = [
@@ -22,5 +26,7 @@ __all__ = [
     "NoAuthProvider",
     "create_app",
     "make_auth_dependency",
+    "make_download_router",
     "make_router",
+    "make_upload_router",
 ]

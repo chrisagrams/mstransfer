@@ -75,5 +75,17 @@ app.include_router(
 `auth_dep` can't be combined with the per-direction arguments. See
 [Authentication](auth.md).
 
+To serve only one direction, build just that half. `make_upload_router`
+has `POST /upload` and the transfer status route; `make_download_router`
+has the file list and download routes. Both also have `GET /health`, and
+take `auth_dep` and `state` like `make_router`. For example, public
+downloads with uploads handled elsewhere:
+
+```python
+from mstransfer import make_download_router
+
+app.include_router(make_download_router(state=state), prefix="/transfer/v1")
+```
+
 Uploads are written to `state.output_dir` regardless of the file provider,
 so create that directory before serving.
