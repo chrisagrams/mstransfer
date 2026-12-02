@@ -219,11 +219,6 @@ def test_make_router_auth_dep_combined_raises() -> None:
         make_router(auth_dep=dep, download_auth_dep=dep)
 
 
-# ---------------------------------------------------------------------------
-# One-direction routers
-# ---------------------------------------------------------------------------
-
-
 def _paths(router: APIRouter) -> set[str]:
     app = FastAPI()
     app.include_router(router)
