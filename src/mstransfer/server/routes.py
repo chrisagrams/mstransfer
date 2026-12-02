@@ -50,16 +50,6 @@ def _state_dependency(state: AppState | None) -> Any:
     return Depends(lambda: state)
 
 
-def _group(auth_dep: Callable[..., Any] | None) -> APIRouter:
-    """Return an empty router whose routes all require *auth_dep*, if given.
-
-    The 401 it can raise is documented on every route.
-    """
-    if auth_dep is None:
-        return APIRouter()
-    return APIRouter(dependencies=[Depends(auth_dep)], responses={401: _ERROR})
-
-
 def make_router(
     auth_dep: Callable[..., Any] | None = None,
     state: AppState | None = None,
@@ -159,7 +149,10 @@ def _health_routes(state_dep: Any) -> APIRouter:
 
 def _upload_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRouter:
     """`POST /upload` and `GET /transfer/{transfer_id}/status`."""
-    router = _group(auth_dep)
+    router = APIRouter(
+        dependencies=[Depends(auth_dep)] if auth_dep else [],
+        responses={401: _ERROR} if auth_dep else {},
+    )
     error = _ERROR
 
     @router.get(
@@ -331,7 +324,10 @@ def _upload_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRo
 
 def _download_routes(state_dep: Any, auth_dep: Callable[..., Any] | None) -> APIRouter:
     """`GET /files` and `GET /files/{filename}`."""
-    router = _group(auth_dep)
+    router = APIRouter(
+        dependencies=[Depends(auth_dep)] if auth_dep else [],
+        responses={401: _ERROR} if auth_dep else {},
+    )
     error = _ERROR
 
     @router.get("/files")
