@@ -78,12 +78,13 @@ def make_router(
             )
             raise TypeError(msg)
         upload_auth_dep = download_auth_dep = auth_dep
-
-    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
-    router = _health_routes(state_dep)
-    router.include_router(_upload_routes(state_dep, upload_auth_dep))
-    router.include_router(_download_routes(state_dep, download_auth_dep))
-    return router
+    return _build(
+        state,
+        upload=True,
+        upload_auth_dep=upload_auth_dep,
+        download=True,
+        download_auth_dep=download_auth_dep,
+    )
 
 
 def make_upload_router(
@@ -97,10 +98,7 @@ def make_upload_router(
     downloads some other way, or not at all.  *state* is as for
     `make_router`.
     """
-    state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
-    router = _health_routes(state_dep)
-    router.include_router(_upload_routes(state_dep, auth_dep))
-    return router
+    return _build(state, upload=True, upload_auth_dep=auth_dep)
 
 
 def make_download_router(
@@ -113,14 +111,19 @@ def make_download_router(
     given.  For an app that serves files but takes no uploads.  *state* is
     as for `make_router`.
     """
+    return _build(state, download=True, download_auth_dep=auth_dep)
+
+
+def _build(
+    state: AppState | None,
+    *,
+    upload: bool = False,
+    upload_auth_dep: Callable[..., Any] | None = None,
+    download: bool = False,
+    download_auth_dep: Callable[..., Any] | None = None,
+) -> APIRouter:
+    """`GET /health`, never protected, plus the chosen route groups."""
     state_dep = Depends(_state_from_app) if state is None else Depends(lambda: state)
-    router = _health_routes(state_dep)
-    router.include_router(_download_routes(state_dep, auth_dep))
-    return router
-
-
-def _health_routes(state_dep: Any) -> APIRouter:
-    """`GET /health`, never protected."""
     router = APIRouter()
 
     @router.get("/health", response_model=HealthResponse)
@@ -132,6 +135,10 @@ def _health_routes(state_dep: Any) -> APIRouter:
             store_as=state.store_as,
         )
 
+    if upload:
+        router.include_router(_upload_routes(state_dep, upload_auth_dep))
+    if download:
+        router.include_router(_download_routes(state_dep, download_auth_dep))
     return router
 
 
