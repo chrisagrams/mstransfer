@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aiofiles
 import aiofiles.os
@@ -35,6 +35,37 @@ def _state_from_app(request: Request) -> AppState:
 logger = logging.getLogger(__name__)
 
 
+_ERROR: dict[str, Any] = {"model": ErrorResponse}
+
+
+class _Guard(NamedTuple):
+    """Route dependencies and 401 response docs for an optional auth dependency."""
+
+    dependencies: list[Any]
+    responses: dict[int | str, dict[str, Any]]
+
+    @classmethod
+    def of(cls, dep: Callable[..., Any] | None) -> _Guard:
+        if dep is None:
+            return cls([], {})
+        return cls([Depends(dep)], {401: _ERROR})
+
+
+def _state_dependency(state: AppState | None) -> Any:
+    """Resolve to *state* if given, else to the including app's `app.state`.
+
+    Typed `Any`, as FastAPI types `Depends()`, so it can default a parameter.
+    """
+    if state is None:
+        return Depends(_state_from_app)
+    _fixed = state
+
+    def _get_state() -> AppState:
+        return _fixed
+
+    return Depends(_get_state)
+
+
 def make_router(
     auth_dep: Callable[..., Any] | None = None,
     state: AppState | None = None,
@@ -49,7 +80,8 @@ def make_router(
     - upload: `POST /upload` and `GET /transfer/{transfer_id}/status`
     - download: `GET /files` and `GET /files/{filename}`
 
-    `GET /health` is never protected.
+    `GET /health` is never protected.  To serve only one group, use
+    `make_upload_router` or `make_download_router`.
 
     Args:
         auth_dep: Optional FastAPI dependency applied to both groups.  Can't
@@ -75,30 +107,50 @@ def make_router(
             raise TypeError(msg)
         upload_auth_dep = download_auth_dep = auth_dep
 
-    if state is not None:
-        _fixed = state
-
-        def _get_state() -> AppState:
-            return _fixed
-
-        state_dep = Depends(_get_state)
-    else:
-        state_dep = Depends(_state_from_app)
-
+    state_dep = _state_dependency(state)
     router = APIRouter()
-    error: dict[str, Any] = {"model": ErrorResponse}
+    _add_health(router, state_dep)
+    _add_upload_routes(router, state_dep, _Guard.of(upload_auth_dep))
+    _add_download_routes(router, state_dep, _Guard.of(download_auth_dep))
+    return router
 
-    def _guard(
-        dep: Callable[..., Any] | None,
-    ) -> tuple[list[Any], dict[int | str, dict[str, Any]]]:
-        """Return the route dependencies and 401 response docs for *dep*."""
-        if dep is None:
-            return [], {}
-        return [Depends(dep)], {401: error}
 
-    upload_protected, upload_auth_errors = _guard(upload_auth_dep)
-    download_protected, download_auth_errors = _guard(download_auth_dep)
+def make_upload_router(
+    auth_dep: Callable[..., Any] | None = None,
+    state: AppState | None = None,
+) -> APIRouter:
+    """Create a router with only the upload routes, plus `GET /health`.
 
+    `POST /upload` and `GET /transfer/{transfer_id}/status`, protected by
+    *auth_dep* if given.  For an app that receives files but serves
+    downloads some other way, or not at all.  *state* is as for
+    `make_router`.
+    """
+    state_dep = _state_dependency(state)
+    router = APIRouter()
+    _add_health(router, state_dep)
+    _add_upload_routes(router, state_dep, _Guard.of(auth_dep))
+    return router
+
+
+def make_download_router(
+    auth_dep: Callable[..., Any] | None = None,
+    state: AppState | None = None,
+) -> APIRouter:
+    """Create a router with only the download routes, plus `GET /health`.
+
+    `GET /files` and `GET /files/{filename}`, protected by *auth_dep* if
+    given.  For an app that serves files but takes no uploads.  *state* is
+    as for `make_router`.
+    """
+    state_dep = _state_dependency(state)
+    router = APIRouter()
+    _add_health(router, state_dep)
+    _add_download_routes(router, state_dep, _Guard.of(auth_dep))
+    return router
+
+
+def _add_health(router: APIRouter, state_dep: Any) -> None:
     @router.get("/health", response_model=HealthResponse)
     async def health(state: AppState = state_dep) -> HealthResponse:
         """Return the server status, version, and storage configuration."""
@@ -107,6 +159,11 @@ def make_router(
             version=__version__,
             store_as=state.store_as,
         )
+
+
+def _add_upload_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> None:
+    upload_protected, upload_auth_errors = guard
+    error = _ERROR
 
     @router.get(
         "/transfer/{transfer_id}/status",
@@ -274,6 +331,11 @@ def make_router(
         finally:
             state.outputs.release(dest)
 
+
+def _add_download_routes(router: APIRouter, state_dep: Any, guard: _Guard) -> None:
+    download_protected, download_auth_errors = guard
+    error = _ERROR
+
     @router.get(
         "/files", dependencies=download_protected, responses=download_auth_errors
     )
@@ -320,5 +382,3 @@ def make_router(
         )
         response.chunk_size = 1024 * 1024
         return response
-
-    return router
