@@ -5,7 +5,7 @@ description = "Transfer mass spectrometry files (mzML/MSZ) between endpoints usi
 readme = "README.md"
 requires-python = ">=3.11.5"
 dependencies = [
-    "mscompress>=1.2.2",
+    "mscompress>=1.2.5",
     "fastapi",
     "starlette>=0.39",  # FileResponse range requests
     "uvicorn[standard]",
