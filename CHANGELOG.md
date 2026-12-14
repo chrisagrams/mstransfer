@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/chrisagrams/mstransfer/compare/v0.5.0...v0.5.1) (2026-12-14)
+
+
+### Dependencies
+
+* bump the production-dependencies group across 1 directory with 3 updates ([#154](https://github.com/chrisagrams/mstransfer/issues/154)) ([0b59429](https://github.com/chrisagrams/mstransfer/commit/0b5942947e60be56c15a51635fd81a9741f100cc))
+
 ## [0.5.0](https://github.com/chrisagrams/mstransfer/compare/v0.4.0...v0.5.0) (2026-12-02)
 
 
